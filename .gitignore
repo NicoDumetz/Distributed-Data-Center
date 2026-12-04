@@ -18,6 +18,7 @@ env/
 htmlcov/
 build/
 dist/
+AGENTS.md
 
 # Node / React / TypeScript
 node_modules/
