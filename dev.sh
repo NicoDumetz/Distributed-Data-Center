@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BACKEND_DIR="$ROOT_DIR/backend"
+FRONTEND_DIR="$ROOT_DIR/front"
+VENV_DIR="$BACKEND_DIR/.venv"
+STACK_PID_FILE="$ROOT_DIR/.dev-stack.pid"
+MODE="${1:-all}"
+
+usage() {
+    echo "Usage: ./dev.sh [all|db|backend|front|stop|status]"
+}
+
+start_db() {
+    docker compose -f "$ROOT_DIR/infra/compose.yaml" up -d
+}
+
+is_stack_running() {
+    [[ -f "$STACK_PID_FILE" ]] || return 1
+    local stack_pid stack_command
+    stack_pid="$(cat "$STACK_PID_FILE")"
+    [[ "$stack_pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$stack_pid" 2>/dev/null || return 1
+    stack_command="$(ps -p "$stack_pid" -o command= 2>/dev/null || true)"
+    [[ "$stack_command" == *"dev.sh all"* ]]
+}
+
+stop_all() {
+    if is_stack_running; then
+        local stack_pid
+        stack_pid="$(cat "$STACK_PID_FILE")"
+        echo "Stopping development services..."
+        kill -TERM "$stack_pid"
+        for _ in {1..30}; do
+            is_stack_running || return 0
+            sleep 1
+        done
+        echo "The development launcher did not stop in time." >&2
+        return 1
+    fi
+
+    rm -f "$STACK_PID_FILE"
+    docker compose -f "$ROOT_DIR/infra/compose.yaml" down
+}
+
+start_backend() {
+    if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+        python3 -m venv "$VENV_DIR"
+    fi
+
+    "$VENV_DIR/bin/python" -m pip install -r "$BACKEND_DIR/requirements.txt"
+    cd "$ROOT_DIR"
+    "$VENV_DIR/bin/python" -m uvicorn backend.main:app --reload
+}
+
+start_front() {
+    if [[ ! -d "$FRONTEND_DIR/node_modules" ]]; then
+        (cd "$FRONTEND_DIR" && npm install)
+    fi
+
+    cd "$FRONTEND_DIR"
+    npm run dev
+}
+
+start_all() {
+    if is_stack_running; then
+        echo "The development stack is already running. Use './dev.sh stop' to stop it." >&2
+        return 1
+    fi
+    rm -f "$STACK_PID_FILE"
+    printf '%s\n' "$$" > "$STACK_PID_FILE"
+
+    BACKEND_PID=""
+    FRONTEND_PID=""
+
+    cleanup_all() {
+        trap - INT TERM EXIT
+        if [[ -n "$BACKEND_PID" ]]; then
+            kill "$BACKEND_PID" 2>/dev/null || true
+        fi
+        if [[ -n "$FRONTEND_PID" ]]; then
+            kill "$FRONTEND_PID" 2>/dev/null || true
+        fi
+        if [[ -n "$BACKEND_PID" ]]; then
+            wait "$BACKEND_PID" 2>/dev/null || true
+        fi
+        if [[ -n "$FRONTEND_PID" ]]; then
+            wait "$FRONTEND_PID" 2>/dev/null || true
+        fi
+        docker compose -f "$ROOT_DIR/infra/compose.yaml" down
+        rm -f "$STACK_PID_FILE"
+    }
+
+    trap cleanup_all EXIT
+    trap 'exit 130' INT TERM
+
+    start_db
+
+    if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+        python3 -m venv "$VENV_DIR"
+    fi
+    "$VENV_DIR/bin/python" -m pip install -r "$BACKEND_DIR/requirements.txt"
+
+    if [[ ! -d "$FRONTEND_DIR/node_modules" ]]; then
+        (cd "$FRONTEND_DIR" && npm install)
+    fi
+
+    "$VENV_DIR/bin/python" -m uvicorn backend.main:app --reload &
+    BACKEND_PID=$!
+    (cd "$FRONTEND_DIR" && exec npm run dev) &
+    FRONTEND_PID=$!
+
+    echo "Backend: http://127.0.0.1:8000"
+    echo "Frontend: see the Vite URL printed below"
+    wait "$BACKEND_PID" "$FRONTEND_PID"
+}
+
+cd "$ROOT_DIR"
+case "$MODE" in
+    all) start_all ;;
+    db) start_db ;;
+    backend) start_backend ;;
+    front) start_front ;;
+    stop) docker compose -f "$ROOT_DIR/infra/compose.yaml" down ;;
+    status) docker compose -f "$ROOT_DIR/infra/compose.yaml" ps ;;
+    stop) stop_all ;;
+    -h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

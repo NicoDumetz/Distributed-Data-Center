@@ -33,3 +33,19 @@ python -m uvicorn main:app --reload
 ```
 
 The API health endpoint is available at <http://127.0.0.1:8000/health>. MySQL DBMS1 is exposed on port `3306` and DBMS2 on port `3307`. The databases use separate persistent Docker volumes. Database connections are not wired into the API yet.
+
+### Development launcher
+
+From the repository root, `./dev.sh` starts both databases, the backend, and the frontend. The first run creates the backend virtual environment and installs its dependencies; it also installs frontend packages if `front/node_modules` does not exist. Press `Ctrl+C` to stop all services started in this mode.
+
+To start one part only, pass its name:
+
+```bash
+./dev.sh db
+./dev.sh backend
+./dev.sh front
+./dev.sh status
+./dev.sh stop
+```
+
+`status` shows the database container status. `stop` stops the full stack if it was started with `./dev.sh`; otherwise, it stops the database containers. It preserves their data volumes. Use `./dev.sh --help` to show the available options. When running an individual foreground mode (`backend` or `front`), press `Ctrl+C` in that terminal to stop it.

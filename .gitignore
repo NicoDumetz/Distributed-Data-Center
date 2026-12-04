@@ -54,3 +54,4 @@ data/processed/
 *.log
 tmp/
 temp/
+.dev-stack.pid
