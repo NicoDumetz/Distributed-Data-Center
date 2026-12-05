@@ -9,11 +9,47 @@ STACK_PID_FILE="$ROOT_DIR/.dev-stack.pid"
 MODE="${1:-all}"
 
 usage() {
-    echo "Usage: ./dev.sh [all|db|backend|front|stop|status]"
+    echo "Usage: ./dev.sh [all|db|hdfs|backend|front|stop|status]"
+}
+
+compose() {
+    local -a compose_command=(docker compose -f "$ROOT_DIR/infra/compose.yaml")
+    if [[ -f "$ROOT_DIR/.env" ]]; then
+        compose_command+=(--env-file "$ROOT_DIR/.env")
+    fi
+    "${compose_command[@]}" "$@"
+}
+
+check_ports() {
+    compose config --format json | python3 -c '
+import json
+import socket
+import sys
+
+services = json.load(sys.stdin)["services"]
+env_keys = {"dbms1": "DBMS1_PORT", "dbms2": "DBMS2_PORT"}
+name_node_ports = {9870: "HDFS_WEB_PORT", 8020: "HDFS_RPC_PORT"}
+for service_name in sys.argv[1:]:
+    for port_config in services[service_name].get("ports", []):
+        port = int(port_config["published"])
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                listener.bind(("0.0.0.0", port))
+        except OSError:
+            env_key = env_keys.get(service_name, name_node_ports.get(port, "HDFS_WEB_PORT"))
+            print(f"Port {port} for {service_name} is already in use. Change {env_key} in .env or stop the process using it.", file=sys.stderr)
+            sys.exit(1)
+'
 }
 
 start_db() {
-    docker compose -f "$ROOT_DIR/infra/compose.yaml" up -d
+    check_ports dbms1 dbms2
+    compose up -d dbms1 dbms2
+}
+
+start_hdfs() {
+    check_ports namenode
+    compose up -d namenode datanode1 datanode2
 }
 
 is_stack_running() {
@@ -41,7 +77,7 @@ stop_all() {
     fi
 
     rm -f "$STACK_PID_FILE"
-    docker compose -f "$ROOT_DIR/infra/compose.yaml" down
+    compose down
 }
 
 start_backend() {
@@ -68,6 +104,7 @@ start_all() {
         echo "The development stack is already running. Use './dev.sh stop' to stop it." >&2
         return 1
     fi
+    check_ports dbms1 dbms2 namenode
     rm -f "$STACK_PID_FILE"
     printf '%s\n' "$$" > "$STACK_PID_FILE"
 
@@ -95,7 +132,7 @@ start_all() {
     trap cleanup_all EXIT
     trap 'exit 130' INT TERM
 
-    start_db
+    compose up -d
 
     if [[ ! -x "$VENV_DIR/bin/python" ]]; then
         python3 -m venv "$VENV_DIR"
@@ -120,10 +157,10 @@ cd "$ROOT_DIR"
 case "$MODE" in
     all) start_all ;;
     db) start_db ;;
+    hdfs) start_hdfs ;;
     backend) start_backend ;;
     front) start_front ;;
-    stop) docker compose -f "$ROOT_DIR/infra/compose.yaml" down ;;
-    status) docker compose -f "$ROOT_DIR/infra/compose.yaml" ps ;;
+    status) compose ps ;;
     stop) stop_all ;;
     -h|--help) usage ;;
     *) usage >&2; exit 2 ;;

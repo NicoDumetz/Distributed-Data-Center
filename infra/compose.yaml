@@ -31,6 +31,60 @@ services:
       retries: 10
       start_period: 20s
 
+  namenode:
+    image: ghcr.io/apache/hadoop:3.4.3
+    hostname: namenode
+    environment:
+      HDFS_NAMENODE_USER: hadoop
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+    ports:
+      - "${HDFS_WEB_PORT:-9870}:9870"
+      - "${HDFS_RPC_PORT:-8020}:8020"
+    volumes:
+      - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - namenode_data:/tmp
+    command: ["bash", "-c", "if [ ! -f /tmp/hadoop/dfs/name/current/VERSION ]; then hdfs namenode -format -nonInteractive; fi; exec hdfs namenode"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/9870'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+  datanode1:
+    image: ghcr.io/apache/hadoop:3.4.3
+    hostname: datanode1
+    environment:
+      HDFS_DATANODE_USER: hadoop
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+    volumes:
+      - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - datanode1_data:/tmp
+    command: ["hdfs", "datanode"]
+    depends_on:
+      namenode:
+        condition: service_healthy
+
+  datanode2:
+    image: ghcr.io/apache/hadoop:3.4.3
+    hostname: datanode2
+    environment:
+      HDFS_DATANODE_USER: hadoop
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+    volumes:
+      - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - datanode2_data:/tmp
+    command: ["hdfs", "datanode"]
+    depends_on:
+      namenode:
+        condition: service_healthy
+
 volumes:
   dbms1_data:
   dbms2_data:
+  namenode_data:
+  datanode1_data:
+  datanode2_data:
