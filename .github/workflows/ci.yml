@@ -71,7 +71,7 @@ jobs:
       - name: Wait for both DataNodes to register
         run: |
           for attempt in $(seq 1 60); do
-            if curl --fail --silent 'http://127.0.0.1:9870/jmx?qry=Hadoop%3Aservice%3DNameNode%2Cname%3DFSNamesystemState' | grep -q '"NumLiveDataNodes":2'; then
+            if curl --fail --silent 'http://127.0.0.1:9870/jmx?qry=Hadoop%3Aservice%3DNameNode%2Cname%3DFSNamesystemState' | grep -Eq '"NumLiveDataNodes"[[:space:]]*:[[:space:]]*2'; then
               exit 0
             fi
             sleep 2

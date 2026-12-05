@@ -80,7 +80,23 @@ is_stack_running() {
     [[ "$stack_command" == *"dev.sh all"* ]]
 }
 
+stop_managed_datanodes() {
+    local project_name network_name container_ids
+    project_name="$(compose config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin).get("name", "infra"))')"
+    network_name="${project_name}_default"
+    container_ids="$(docker ps -q --filter "network=$network_name" --filter label=mini-pacs.datanode)"
+    if [[ -z "$container_ids" ]]; then
+        return 0
+    fi
+
+    echo "Force-stopping dynamically managed DataNodes on $network_name (no HDFS decommission; containers and volumes are preserved)."
+    while IFS= read -r container_id; do
+        [[ -z "$container_id" ]] || docker stop "$container_id"
+    done <<< "$container_ids"
+}
+
 stop_all() {
+    stop_managed_datanodes
     if is_stack_running; then
         local stack_pid
         stack_pid="$(cat "$STACK_PID_FILE")"
@@ -120,6 +136,8 @@ reset_all() {
 
     if is_stack_running; then
         stop_all
+    else
+        stop_managed_datanodes
     fi
     compose_manager down --volumes --remove-orphans
     compose up -d --wait
@@ -179,6 +197,7 @@ start_all() {
         if [[ -n "$FRONTEND_PID" ]]; then
             wait "$FRONTEND_PID" 2>/dev/null || true
         fi
+        stop_managed_datanodes || true
         compose_manager down
         rm -f "$STACK_PID_FILE"
     }
