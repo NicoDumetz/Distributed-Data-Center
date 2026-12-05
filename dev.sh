@@ -9,7 +9,7 @@ STACK_PID_FILE="$ROOT_DIR/.dev-stack.pid"
 MODE="${1:-all}"
 
 usage() {
-    echo "Usage: ./dev.sh [all|db|hdfs|backend|front|stop|status]"
+    echo "Usage: ./dev.sh [all|db|hdfs|backend|front|stop|reset|status]"
 }
 
 compose() {
@@ -79,6 +79,42 @@ stop_all() {
 
     rm -f "$STACK_PID_FILE"
     compose down
+}
+
+reset_all() {
+    local confirmation
+    if [[ ! -f "$ROOT_DIR/.env" ]]; then
+        echo "Create .env from .env.example and configure the admin credentials first." >&2
+        return 1
+    fi
+    for setting in ADMIN_USERNAME ADMIN_PASSWORD AUTH_JWT_SECRET; do
+        if ! grep -Eq "^${setting}=.+$" "$ROOT_DIR/.env"; then
+            echo "Set a non-empty ${setting} in .env before resetting." >&2
+            return 1
+        fi
+    done
+
+    echo "WARNING: this deletes the MySQL and HDFS Docker volumes and all data stored in them."
+    read -r -p "Type RESET to continue: " confirmation
+    if [[ "$confirmation" != "RESET" ]]; then
+        echo "Reset cancelled."
+        return 1
+    fi
+
+    if is_stack_running; then
+        stop_all
+    fi
+    compose down --volumes --remove-orphans
+    compose up -d --wait
+
+    if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+        python3 -m venv "$VENV_DIR"
+    fi
+    "$VENV_DIR/bin/python" -m pip install -r "$BACKEND_DIR/requirements.txt"
+    cd "$ROOT_DIR"
+    "$VENV_DIR/bin/python" -m alembic -c alembic.ini upgrade head
+    "$VENV_DIR/bin/python" -m backend.cli create-admin --from-env
+    echo "Reset complete. Databases and HDFS are running; start the API with './dev.sh backend'."
 }
 
 start_backend() {
@@ -163,6 +199,7 @@ case "$MODE" in
     front) start_front ;;
     status) compose ps ;;
     stop) stop_all ;;
+    reset) reset_all ;;
     -h|--help) usage ;;
     *) usage >&2; exit 2 ;;
 esac

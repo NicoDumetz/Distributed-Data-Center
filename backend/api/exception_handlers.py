@@ -17,11 +17,12 @@
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from backend.core.errors import DuplicateResource, InvalidRequest, ResourceNotFound, ServiceUnavailable
+from backend.core.errors import AuthenticationFailed, DuplicateResource, InvalidRequest, ResourceNotFound, ServiceUnavailable
 
 
 def registerExceptionHandlers(app: FastAPI) -> None:
     app.add_exception_handler(ResourceNotFound, notFoundHandler)
+    app.add_exception_handler(AuthenticationFailed, authenticationFailedHandler)
     app.add_exception_handler(DuplicateResource, conflictHandler)
     app.add_exception_handler(InvalidRequest, invalidRequestHandler)
     app.add_exception_handler(ServiceUnavailable, unavailableHandler)
@@ -29,6 +30,11 @@ def registerExceptionHandlers(app: FastAPI) -> None:
 
 async def notFoundHandler(request: Request, error: ResourceNotFound) -> JSONResponse:
     return JSONResponse(status_code=404, content={"detail": str(error)})
+
+
+async def authenticationFailedHandler(request: Request, error: AuthenticationFailed) -> JSONResponse:
+    request.state.audit_user_id = error.audit_user_id
+    return JSONResponse(status_code=401, content={"detail": str(error)}, headers={"WWW-Authenticate": "Bearer"})
 
 
 async def conflictHandler(request: Request, error: DuplicateResource) -> JSONResponse:

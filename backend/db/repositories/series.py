@@ -17,7 +17,7 @@
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from backend.db.models import Instance, Series, Study
+from backend.db.models import Instance, Series
 
 
 def getByUid(session: Session, uid: str) -> Series | None:

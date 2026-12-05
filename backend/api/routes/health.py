@@ -16,8 +16,10 @@
 # ===========================================================================
 
 from fastapi import APIRouter
-from backend.core.errors import ServiceUnavailable
+from fastapi.responses import JSONResponse
+
 from backend.storage import storage
+from backend.services.health import getReadiness
 
 router = APIRouter(tags=["health"])
 
@@ -31,3 +33,9 @@ def getHealth() -> dict[str, str]:
 def getHdfsHealth() -> dict[str, str]:
     storage.health()
     return {"status": "ok", "service": "hdfs"}
+
+
+@router.get("/health/ready", summary="Check DBMS, WebHDFS, NameNode and DataNode readiness", responses={503: {"description": "One or more required services are unavailable"}})
+def getServiceReadiness() -> JSONResponse:
+    status_code, payload = getReadiness()
+    return JSONResponse(status_code=status_code, content=payload)

@@ -122,7 +122,7 @@ def readDicom(content: bytes) -> dict[str, object]:
     return {
         "issuer": issuer, "code": code,
         "birth_date": dicomDate(dataset, "PatientBirthDate"), "sex": dicomText(dataset, "PatientSex", max_length=16),
-        "study_uid": dicomUid(dataset, "StudyInstanceUID"), "study_id": dicomText(dataset, "StudyID", max_length=64),
+        "study_uid": dicomUid(dataset, "StudyInstanceUID"), "study_id": dicomText(dataset, "StudyID", max_length=16),
         "accession_number": dicomText(dataset, "AccessionNumber", max_length=64), "study_date": dicomDate(dataset, "StudyDate"),
         "study_time": dicomTime(dataset, "StudyTime"), "study_description": dicomText(dataset, "StudyDescription", max_length=255),
         "series_uid": dicomUid(dataset, "SeriesInstanceUID"), "modality": dicomText(dataset, "Modality", True, 16),

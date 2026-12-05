@@ -15,9 +15,10 @@
 #
 # ===========================================================================
 
+import json
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from backend.core.errors import ServiceUnavailable
 from backend.core.config import Settings, loadSettings
 
@@ -45,6 +46,18 @@ class WebHdfsStorage:
 
     def health(self) -> None:
         self._request("GET", "/", {"op": "GETHOMEDIRECTORY"})
+
+    def liveDataNodeCount(self) -> int:
+        jmx_query = urlencode({"qry": "Hadoop:service=NameNode,name=FSNamesystemState"})
+        try:
+            with urlopen(f"{self.base_url}/jmx?{jmx_query}", timeout=self.timeout) as response:
+                beans = json.loads(response.read()).get("beans", [])
+            live_count = beans[0].get("NumLiveDataNodes") if beans else None
+            if not isinstance(live_count, int) or live_count < 0:
+                raise ValueError("NameNode JMX omitted NumLiveDataNodes")
+            return live_count
+        except (OSError, URLError, ValueError, TypeError) as error:
+            raise ServiceUnavailable("Could not read live DataNode count from NameNode JMX") from error
 
     def put(self, path: str, content: bytes) -> None:
         url = self._url(path, {"op": "CREATE", "overwrite": "true"})

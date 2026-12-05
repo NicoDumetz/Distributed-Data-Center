@@ -19,6 +19,8 @@ docker compose --env-file .env -f infra/compose.yaml up -d namenode datanode1 da
 
 The HDFS image is the Apache-published `ghcr.io/apache/hadoop:3.4.3` for all three nodes. Using one pinned upstream version keeps their Hadoop protocols compatible and avoids relying on older third-party images. The NameNode UI and WebHDFS are available at <http://localhost:9870>; the NameNode RPC port is `8020`. HDFS metadata and each DataNode's blocks persist in separate Docker volumes. WebHDFS is enabled with a replication factor of two for the two DataNodes. DataNode HTTP ports are published on `19864` and `19865` so a backend launched on the host can follow WebHDFS redirects; these host ports can be changed with `HDFS_DATANODE1_PORT` and `HDFS_DATANODE2_PORT`.
 
+For this local, non-Kerberized setup, `HDFS_WEBHDFS_USER` defaults to `hadoop`, matching the NameNode process identity configured in Compose. Hadoop applies HDFS directory permissions to the WebHDFS user, and the NameNode process identity is the HDFS superuser; see the [Hadoop 3.4.3 permissions guide](https://hadoop.apache.org/docs/r3.4.3/hadoop-project-dist/hadoop-hdfs/HdfsPermissionsGuide.html). Keep this development configuration on a trusted local machine.
+
 From the repository root, install the FastAPI backend dependencies:
 
 ```bash
@@ -35,7 +37,7 @@ The API health endpoints are <http://127.0.0.1:8000/health> and <http://127.0.0.
 
 ## Local PACS API
 
-The API is for local demonstrations with synthetic or anonymized data. It is not protected by authentication and is not suitable for real patient data. This warning is also shown in Swagger at <http://localhost:8000/docs>.
+The API is for local demonstrations with synthetic or anonymized data. Catalogue, import and download operations require authentication; the application is not suitable for real patient data. This warning is also shown in Swagger at <http://localhost:8000/docs>.
 
 | Resource | Endpoints |
 | --- | --- |
@@ -52,8 +54,9 @@ Instance import accepts a DICOM Part 10 file only. The backend validates it, ext
 
 ```text
 backend/
-├── api/                 # FastAPI routers and HTTP error mapping
-│   └── routes/          # Health, patients, studies, series, instances
+├── api/                 # FastAPI dependencies, middleware, routers and HTTP errors
+│   └── routes/          # Health, auth, users, patients, studies, series, instances
+├── cli.py               # Interactive first-admin setup
 ├── core/                # Runtime settings and domain errors
 ├── db/                  # Models, connections, sharding and repositories
 ├── migrations/          # Alembic schema revisions
@@ -61,9 +64,63 @@ backend/
 ├── services/            # Business rules and cross-fragment coordination
 ├── storage/             # WebHDFS client
 └── main.py              # Application setup
+tests/                   # Fast unit and opt-in integration tests
 ```
 
 `pydicom` validates and reads DICOM metadata; `python-multipart` supports Swagger file uploads. Instance file bytes are stored in HDFS, never in MySQL. WebHDFS errors return `503`; failed imports are logged and leave an instance row marked `FAILED` when the database remains available. WebHDFS redirects to the DataNode HTTP hostname, so Compose pins the advertised names and publishes those HTTP ports for a host-run backend.
+
+## Authentication, roles and audit
+
+Catalogue, import and download routes require a bearer token. `ADMIN` can manage users and delete resources; `RADIOLOGIST` can read the catalogue and import or download DICOM files. Passwords are salted PBKDF2-HMAC-SHA256 hashes. Access tokens use HS256 and expire after `AUTH_TOKEN_EXPIRE_MINUTES`; configure `AUTH_JWT_SECRET` to a randomly generated value of at least 32 characters before using login:
+
+```bash
+openssl rand -hex 32
+```
+
+Copy the generated value into your local, ignored `.env`. No account is created automatically. After the schema migration, you can create the first administrator interactively:
+
+```bash
+python -m backend.cli create-admin
+```
+
+Or set `ADMIN_USERNAME` and `ADMIN_PASSWORD` in `.env` and explicitly create it from those values:
+
+```bash
+python -m backend.cli create-admin --from-env
+```
+
+Use `POST /auth/login` in Swagger to obtain a token and the **Authorize** button to try protected operations. `GET /auth/me` returns the current account. User administration is under `/users`; responses never include password hashes. `GET /health` and `GET /health/hdfs` remain public. `GET /health/ready` reports each MySQL, WebHDFS, NameNode and expected DataNode check and returns `503` while a required dependency is unavailable.
+
+Important authentication, account, catalogue, import, download, delete and failure events are written to DBMS1's `audit_logs`. Target identifiers are hashed and audit details are restricted to operational metadata; passwords, tokens, patient names and file contents are not recorded. An audit write failure is logged without replacing the underlying HTTP result. This authentication layer is intended for local educational demonstrations with synthetic or anonymized data; it has not undergone a production security review and is not suitable for real patient data.
+
+## Tests and CI
+
+Install the pinned development tools and run quick tests and lint from the repository root:
+
+```bash
+python -m pip install -r backend/requirements-dev.txt
+ruff check backend tests
+python -m pytest -m "not integration" -q
+```
+
+Integration tests require both MySQL databases and HDFS to be running and migrated. They create only synthetic data:
+
+```bash
+docker compose --env-file .env -f infra/compose.yaml up -d --wait dbms1 dbms2 namenode datanode1 datanode2
+python -m alembic -c alembic.ini upgrade head
+RUN_INTEGRATION_TESTS=1 python -m pytest -m integration -q
+```
+
+GitHub Actions runs lint, quick tests, Compose validation, backend image build, and integration tests. The integration job verifies `upgrade head`, `downgrade base`, and `upgrade head` against both fresh MySQL services. A version tag such as `v1.0.0` publishes `ghcr.io/<owner>/<repository>/backend` only after all CI jobs pass; no deployment target is configured.
+
+To recreate only the local MySQL schemas with the single initial migration, stop the backend and run:
+
+```bash
+python -m alembic -c alembic.ini downgrade base
+python -m alembic -c alembic.ini upgrade head
+```
+
+This removes MySQL tables and their rows. It does not remove Docker volumes or HDFS data. Do not run the downgrade if you need to keep local MySQL records.
 
 ## Database schema and partitioning
 
@@ -109,6 +166,9 @@ To start one part only, pass its name:
 ./dev.sh front
 ./dev.sh status
 ./dev.sh stop
+./dev.sh reset
 ```
 
-`status` shows the container status. Before starting Docker services, the launcher checks their published ports and stops with a message if a port is already occupied. `stop` stops the full stack if it was started with `./dev.sh`; otherwise, it stops the containers. It preserves their data volumes. Use `./dev.sh --help` to show the available options. When running an individual foreground mode (`backend` or `front`), press `Ctrl+C` in that terminal to stop it.
+`status` shows the container status. Before starting Docker services, the launcher checks their published ports and stops with a message if a port is already occupied. `stop` stops the full stack if it was started with `./dev.sh`; otherwise, it stops the containers. It preserves their data volumes.
+
+`reset` asks you to type `RESET`, then deletes and recreates the MySQL and HDFS volumes, reapplies the initial migration, and creates the admin account using `ADMIN_USERNAME` and `ADMIN_PASSWORD` from `.env`. This permanently erases all local database and HDFS data. It leaves the infrastructure running; start the backend with `./dev.sh backend`. Use `./dev.sh --help` to show the available options. When running an individual foreground mode (`backend` or `front`), press `Ctrl+C` in that terminal to stop it.

@@ -16,20 +16,24 @@
 # ===========================================================================
 
 from datetime import date
-from fastapi import APIRouter, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
+from backend.api.audit_middleware import hashAuditTarget
+from backend.api.dependencies import getCurrentUser, requireRoles
 from backend.schemas.common import Page
 from backend.schemas.studies import StudyCreate, StudyDetailResponse, StudyResponse, StudyUpdate
 from backend.services.studies import createStudy, deleteStudy, getStudy, listStudyPage, updateStudy
 
-router = APIRouter(tags=["studies"])
+router = APIRouter(tags=["studies"], dependencies=[Depends(getCurrentUser)])
 
 
-@router.post("/studies", response_model=StudyResponse, status_code=status.HTTP_201_CREATED, summary="Create an examination", responses={404: {"description": "Patient not found"}, 409: {"description": "Study or series identifier already exists"}})
-def createStudyRoute(payload: StudyCreate) -> StudyResponse:
-    return createStudy(payload)
+@router.post("/studies", response_model=StudyResponse, status_code=status.HTTP_201_CREATED, summary="Create an examination", responses={401: {"description": "Authentication required"}, 403: {"description": "Administrator role required"}, 404: {"description": "Patient not found"}, 409: {"description": "Study or series identifier already exists"}}, dependencies=[Depends(requireRoles("ADMIN"))])
+def createStudyRoute(payload: StudyCreate, request: Request) -> StudyResponse:
+    result = createStudy(payload)
+    request.state.audit_target_id = hashAuditTarget(result.study_instance_uid)
+    return result
 
 
-@router.get("/studies", response_model=Page[StudyResponse], summary="Search examinations", description="A complete patient identity queries its selected fragment. Without it, both fragments are queried and merged before pagination.")
+@router.get("/studies", response_model=Page[StudyResponse], summary="Search examinations", description="A complete patient identity queries its selected fragment. Without it, both fragments are queried and merged before pagination.", responses={401: {"description": "Authentication required"}})
 def listStudiesRoute(issuer_of_patient_id: str | None = Query(default=None, description="Patient identity issuer"), patient_code: str | None = Query(default=None, description="Pseudonymized patient code"), date_from: date | None = Query(default=None, description="Inclusive examination date lower bound", examples=["2025-01-01"]), date_to: date | None = Query(default=None, description="Inclusive examination date upper bound", examples=["2025-12-31"]), modality: str | None = Query(default=None, description="Exact DICOM modality", examples=["CT"]), offset: int = Query(default=0, ge=0, le=10000), limit: int = Query(default=20, ge=1, le=100)) -> Page[StudyResponse]:
     return listStudyPage(issuer_of_patient_id, patient_code, date_from, date_to, modality, offset, limit)
 
@@ -39,12 +43,14 @@ def getStudyRoute(study_instance_uid: str) -> StudyDetailResponse:
     return getStudy(study_instance_uid)
 
 
-@router.put("/studies/{study_instance_uid}", response_model=StudyResponse, summary="Update examination metadata", responses={404: {"description": "Examination not found"}})
-def updateStudyRoute(study_instance_uid: str, payload: StudyUpdate) -> StudyResponse:
-    return updateStudy(study_instance_uid, payload)
+@router.put("/studies/{study_instance_uid}", response_model=StudyResponse, summary="Update examination metadata", responses={401: {"description": "Authentication required"}, 403: {"description": "Administrator role required"}, 404: {"description": "Examination not found"}}, dependencies=[Depends(requireRoles("ADMIN"))])
+def updateStudyRoute(study_instance_uid: str, payload: StudyUpdate, request: Request) -> StudyResponse:
+    result = updateStudy(study_instance_uid, payload)
+    request.state.audit_target_id = hashAuditTarget(study_instance_uid)
+    return result
 
 
-@router.delete("/studies/{study_instance_uid}", status_code=status.HTTP_204_NO_CONTENT, summary="Delete an examination", responses={404: {"description": "Examination not found"}, 409: {"description": "Examination has linked series"}})
+@router.delete("/studies/{study_instance_uid}", status_code=status.HTTP_204_NO_CONTENT, summary="Delete an examination", responses={401: {"description": "Authentication required"}, 403: {"description": "Administrator role required"}, 404: {"description": "Examination not found"}, 409: {"description": "Examination has linked series"}}, dependencies=[Depends(requireRoles("ADMIN"))])
 def deleteStudyRoute(study_instance_uid: str) -> Response:
     deleteStudy(study_instance_uid)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
