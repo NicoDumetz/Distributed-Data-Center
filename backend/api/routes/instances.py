@@ -21,7 +21,8 @@ from backend.api.audit_middleware import hashAuditTarget
 from backend.api.dependencies import getCurrentUser, requireRoles
 from backend.schemas.common import Page
 from backend.schemas.instances import InstanceDetailResponse, InstanceListItem, InstanceUploadResponse
-from backend.services.instances import MAX_UPLOAD_BYTES, createInstance, deleteInstance, getInstance, getInstanceFile, listInstancePage
+from backend.schemas.operations import RetryInstanceResponse
+from backend.services.instances import MAX_UPLOAD_BYTES, createInstance, deleteInstance, getInstance, getInstanceFile, listInstancePage, retryFailedInstance
 
 router = APIRouter(tags=["instances"], dependencies=[Depends(getCurrentUser)])
 
@@ -39,6 +40,15 @@ async def uploadInstanceRoute(request: Request, response: Response, file: Upload
 @router.get("/instances", response_model=Page[InstanceListItem], summary="List instances globally", description="Lists instance metadata across both fragments; patient identity filters must be supplied together.")
 def listInstancesRoute(study_instance_uid: str | None = Query(default=None), series_instance_uid: str | None = Query(default=None), issuer_of_patient_id: str | None = Query(default=None), patient_code: str | None = Query(default=None), offset: int = Query(default=0, ge=0, le=10000), limit: int = Query(default=20, ge=1, le=100)) -> Page[InstanceListItem]:
     return listInstancePage(study_instance_uid, series_instance_uid, issuer_of_patient_id, patient_code, offset, limit)
+
+
+@router.post("/instances/{sop_instance_uid}/retry", response_model=RetryInstanceResponse, summary="Retry a failed DICOM storage operation", description="Upload the original DICOM again. Its SOP Instance UID and SHA-256 must match the existing PENDING or FAILED catalogue row.", dependencies=[Depends(requireRoles("ADMIN", "RADIOLOGIST"))], responses={404: {"description": "Instance not found"}, 409: {"description": "Uploaded content differs from the existing instance"}})
+async def retryInstanceRoute(sop_instance_uid: str, request: Request, file: UploadFile = File(description="Original DICOM Part 10 file")) -> RetryInstanceResponse:
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    state = retryFailedInstance(content, sop_instance_uid)
+    request.state.audit_target_id = hashAuditTarget(sop_instance_uid)
+    request.state.audit_details = {"result": state}
+    return RetryInstanceResponse(sop_instance_uid=sop_instance_uid, result="stored", storage_state=state)
 
 
 @router.get("/instances/{sop_instance_uid}", response_model=InstanceDetailResponse, summary="Get DICOM instance metadata", responses={404: {"description": "Instance not found"}})

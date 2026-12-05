@@ -23,6 +23,12 @@ class DuplicateResource(Exception):
     pass
 
 
+class ArchiveImportConflict(DuplicateResource):
+    def __init__(self, message: str, report: object):
+        super().__init__(message)
+        self.report = report
+
+
 class InvalidRequest(Exception):
     pass
 

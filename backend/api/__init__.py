@@ -23,6 +23,7 @@ from backend.api.routes.instances import router as instancesRouter
 from backend.api.routes.series import router as seriesRouter
 from backend.api.routes.studies import router as studiesRouter
 from backend.api.routes.users import router as usersRouter
+from backend.api.routes.admin import router as adminRouter
 
 router = APIRouter()
 router.include_router(healthRouter)
@@ -32,3 +33,4 @@ router.include_router(patientsRouter)
 router.include_router(studiesRouter)
 router.include_router(seriesRouter)
 router.include_router(instancesRouter)
+router.include_router(adminRouter)

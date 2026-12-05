@@ -143,6 +143,16 @@ def findExistingInstance(sop_uid: str) -> tuple | None:
     return None
 
 
+def markInstanceFailed(sop_uid: str, issuer: str, code: str) -> None:
+    try:
+        with openPatientSession(issuer, code) as session, session.begin():
+            instance = session.get(Instance, sop_uid)
+            if instance is not None:
+                updateStorageState(session, instance, "FAILED")
+    except Exception:
+        logger.exception("Could not mark DICOM instance %s as FAILED", sop_uid)
+
+
 def ensureCatalogRows(session, metadata: dict[str, object]) -> tuple[Patient, Series]:
     patient = getByIdentity(session, metadata["issuer"], metadata["code"])
     if patient is None:
@@ -173,11 +183,14 @@ def createInstance(content: bytes) -> InstanceUploadResponse:
     digest = sha256(content).hexdigest()
     existing = findExistingInstance(sop_uid)
     if existing is not None:
-        instance, _, _, _ = existing
+        instance, _, existing_issuer, existing_code = existing
         if instance.sha256 != digest:
             raise DuplicateResource("SOP Instance UID already exists with different file content")
-        if instance.storage_state == "STORED" and storage.exists(instance.hdfs_path):
-            return InstanceUploadResponse(already_existed=True, instance=toInstanceResponse(existing))
+        if instance.storage_state == "STORED":
+            existing_content = storage.readIfExists(instance.hdfs_path)
+            if existing_content is not None and sha256(existing_content).hexdigest() == digest:
+                return InstanceUploadResponse(already_existed=True, instance=toInstanceResponse(existing))
+            markInstanceFailed(sop_uid, existing_issuer, existing_code)
     hdfs_path = makeHdfsPath(metadata["issuer"], metadata["code"], metadata["study_uid"], metadata["series_uid"], sop_uid)
     with openClinicalSessions() as sessions:
         for fragment, session in zip(DatabaseFragment, sessions):
@@ -191,6 +204,8 @@ def createInstance(content: bytes) -> InstanceUploadResponse:
                 instance = insertInstance(session, sop_instance_uid=sop_uid, series_instance_uid=series.series_instance_uid, sop_class_uid=metadata["sop_class_uid"], instance_number=metadata["instance_number"], transfer_syntax_uid=metadata["transfer_syntax_uid"], hdfs_path=hdfs_path, size_bytes=len(content), sha256=digest, storage_state="PENDING")
             elif instance.sha256 != digest:
                 raise DuplicateResource("SOP Instance UID already exists with different file content")
+            else:
+                updateStorageState(session, instance, "PENDING")
             row = (instance, metadata["study_uid"], patient.issuer_of_patient_id, patient.patient_code)
     except IntegrityError as error:
         raise DuplicateResource("A DICOM study, series or instance identifier already exists") from error
@@ -212,10 +227,32 @@ def createInstance(content: bytes) -> InstanceUploadResponse:
                     updateStorageState(session, saved, "FAILED")
         except Exception:
             logger.exception("Could not mark DICOM instance %s as FAILED", sop_uid)
+        try:
+            storage.delete(hdfs_path)
+        except Exception:
+            logger.exception("Could not clean partial HDFS data for SOP Instance UID %s", sop_uid)
         if isinstance(error, (DuplicateResource, ResourceNotFound)):
             raise
         raise ServiceUnavailable("DICOM metadata is recorded as FAILED because HDFS storage did not complete") from error
     return InstanceUploadResponse(already_existed=existing is not None, instance=toInstanceResponse(row))
+
+
+def retryFailedInstance(content: bytes, sop_uid: str) -> str:
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise InvalidRequest("DICOM upload exceeds the configured instance-size limit")
+    metadata = readDicom(content)
+    if metadata["sop_uid"] != sop_uid:
+        raise InvalidRequest("Uploaded DICOM SOP Instance UID does not match the requested UID")
+    existing = findExistingInstance(sop_uid)
+    if existing is None:
+        raise ResourceNotFound("Instance not found")
+    instance = existing[0]
+    if sha256(content).hexdigest() != instance.sha256:
+        raise DuplicateResource("Retry content does not match the registered SHA-256")
+    if instance.storage_state not in {"PENDING", "FAILED"}:
+        raise InvalidRequest("Only PENDING or FAILED instances can be retried")
+    createInstance(content)
+    return "STORED"
 
 
 def listInstancePage(study_uid: str | None, series_uid: str | None, issuer: str | None, code: str | None, offset: int, limit: int) -> Page[InstanceListItem]:
@@ -246,13 +283,18 @@ def getInstanceFile(sop_uid: str) -> tuple[bytes, str]:
     row = findExistingInstance(sop_uid)
     if row is None:
         raise ResourceNotFound("Instance not found")
-    instance, _, _, _ = row
+    instance, _, issuer, code = row
     if instance.storage_state != "STORED":
         raise ServiceUnavailable("DICOM instance file is not currently stored")
     try:
         content = storage.read(instance.hdfs_path)
     except HdfsFileNotFound as error:
+        markInstanceFailed(sop_uid, issuer, code)
         raise ServiceUnavailable("DICOM instance metadata exists but its HDFS file is missing") from error
+    if sha256(content).hexdigest() != instance.sha256:
+        logger.error("DICOM integrity check failed for SOP Instance UID %s", sop_uid)
+        markInstanceFailed(sop_uid, issuer, code)
+        raise ServiceUnavailable("DICOM instance failed its stored SHA-256 integrity check")
     return content, sop_uid
 
 

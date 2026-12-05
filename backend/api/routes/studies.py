@@ -16,14 +16,33 @@
 # ===========================================================================
 
 from datetime import date
-from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
 from backend.api.audit_middleware import hashAuditTarget
 from backend.api.dependencies import getCurrentUser, requireRoles
 from backend.schemas.common import Page
 from backend.schemas.studies import StudyCreate, StudyDetailResponse, StudyResponse, StudyUpdate
+from backend.schemas.operations import StudyArchiveImportResponse
+from backend.services.archive_import import importStudyArchive
+from backend.core.config import loadSettings
+from backend.core.errors import ArchiveImportConflict
+from fastapi.responses import JSONResponse
 from backend.services.studies import createStudy, deleteStudy, getStudy, listStudyPage, updateStudy
 
 router = APIRouter(tags=["studies"], dependencies=[Depends(getCurrentUser)])
+
+
+@router.post("/studies/import", response_model=StudyArchiveImportResponse, summary="Import a complete DICOM study ZIP", description="Accepts one ZIP for a single patient and Study Instance UID. Limits are configured by DICOM_ARCHIVE_MAX_FILES, DICOM_ARCHIVE_MAX_BYTES, DICOM_ARCHIVE_MAX_UNCOMPRESSED_BYTES and DICOM_MAX_INSTANCE_BYTES. Previously stored identical instances are skipped. HDFS and MySQL are not a distributed transaction: a storage failure can leave successful earlier instances imported and the failed instance marked FAILED.", responses={409: {"description": "An SOP Instance UID already exists with different content"}, 422: {"description": "Invalid ZIP or inconsistent DICOM metadata"}, 503: {"description": "Required storage service unavailable"}}, dependencies=[Depends(requireRoles("ADMIN", "RADIOLOGIST"))])
+async def importStudyArchiveRoute(request: Request, file: UploadFile = File(description="ZIP archive containing DICOM Part 10 instances")) -> StudyArchiveImportResponse | JSONResponse:
+    content = await file.read(loadSettings().max_archive_bytes + 1)
+    request.state.audit_target_id = hashAuditTarget("grouped-study-import")
+    try:
+        result = importStudyArchive(content)
+    except ArchiveImportConflict as error:
+        request.state.audit_details = {"series_count": error.report.series_count, "instance_count": len(error.report.instances), "imported_count": 0, "duplicate_count": error.report.duplicate_count, "failed_count": error.report.failed_count}
+        return JSONResponse(status_code=409, content={"detail": str(error), "result": error.report.model_dump(mode="json")})
+    request.state.audit_target_id = hashAuditTarget(result.study_instance_uid)
+    request.state.audit_details = {"series_count": result.series_count, "instance_count": len(result.instances), "imported_count": result.imported_count, "duplicate_count": result.duplicate_count, "failed_count": result.failed_count}
+    return result
 
 
 @router.post("/studies", response_model=StudyResponse, status_code=status.HTTP_201_CREATED, summary="Create an examination", responses={401: {"description": "Authentication required"}, 403: {"description": "Administrator role required"}, 404: {"description": "Patient not found"}, 409: {"description": "Study or series identifier already exists"}}, dependencies=[Depends(requireRoles("ADMIN"))])

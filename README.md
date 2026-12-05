@@ -45,10 +45,54 @@ The API is for local demonstrations with synthetic or anonymized data. Catalogue
 | Studies | `POST /studies`, `GET /studies`, `GET /studies/{study_instance_uid}`, `PUT /studies/{study_instance_uid}`, `DELETE /studies/{study_instance_uid}` |
 | Series | `POST /series`, `GET /series`, `GET /series/{series_instance_uid}`, `PUT /series/{series_instance_uid}`, `DELETE /series/{series_instance_uid}` |
 | Instances | `POST /instances` (multipart DICOM import), `GET /instances`, `GET /instances/{sop_instance_uid}`, `GET /instances/{sop_instance_uid}/file`, `DELETE /instances/{sop_instance_uid}` |
+| Grouped import | `POST /studies/import` (multipart ZIP containing one study) |
+| Recovery and operations | `POST /instances/{sop_instance_uid}/retry`, `/admin/cluster/*`, `POST /admin/storage/reconcile` |
+| Cluster administration | `GET /admin/cluster/overview`, `GET /admin/cluster/datanodes`, `POST /admin/cluster/datanodes`, per-node `decommission` and `recommission`, `GET /admin/cluster/operations/{operation_id}` |
 
 List endpoints return `{items, total, offset, limit}` and accept `offset` (0–10000) and `limit` (1–100). Global lists query both fragments and merge a stable sort before pagination. Supplying both patient identity fields to a study or instance search routes the query to that patient's fragment. Patient identifiers in all API requests and responses use `(issuer_of_patient_id, patient_code)`; local patient IDs and fragment names are never returned. Study creation and its optional series use one transaction.
 
 Instance import accepts a DICOM Part 10 file only. The backend validates it, extracts patient/study/series/instance metadata, computes SHA-256, uploads through WebHDFS, and marks the row `STORED` only after HDFS confirms the write. `IssuerOfPatientID` is used when present; otherwise the configurable local `DICOM_DEFAULT_ISSUER` (example: `DEMO-HOSPITAL`) supplies the namespace. Identical SOP Instance UID and content hash is idempotent; a different hash for an existing SOP UID returns `409`. Instance metadata has no `PUT` endpoint because it is derived from the source DICOM file. Deletes respect foreign keys; a patient, study, or series with linked records cannot be deleted. Instance deletion removes the HDFS file and metadata together, with a best-effort file restore if the database delete fails.
+
+`POST /studies/import` accepts a `file` multipart field containing a ZIP of DICOM Part 10 files. It allows one patient and one Study Instance UID, with multiple series. Directories, `DICOMDIR`, `.DS_Store`, `__MACOSX`, and AppleDouble files are ignored. Traversal paths, links, encrypted members, invalid DICOM files, duplicate SOP UIDs inside the ZIP, and mixed patient/study archives are rejected before database or HDFS writes. A same-UID/same-SHA instance is returned as `duplicate_ignored`; a known different-SHA conflict aborts the archive before writes and returns `409` with per-instance outcomes. If HDFS fails after writing begins, prior successful instances remain imported, the failing instance is recorded as `FAILED` when MySQL is available, and later items are reported as not started. MySQL and HDFS do not share an atomic transaction. Temporary files are removed when request processing ends; partial HDFS cleanup is best effort and failures are logged.
+
+Configure archive limits in `.env`: `DICOM_MAX_INSTANCE_BYTES` (256 MiB), `DICOM_ARCHIVE_MAX_FILES` (500 entries), `DICOM_ARCHIVE_MAX_BYTES` (512 MiB compressed upload), and `DICOM_ARCHIVE_MAX_UNCOMPRESSED_BYTES` (2 GiB of extracted instance data). `DICOMDIR` is treated as an index and is not imported. These defaults are intended for local synthetic or anonymized demonstrations.
+
+`POST /instances/{sop_instance_uid}/retry` accepts the original DICOM in the `file` multipart field and retries only a `PENDING` or `FAILED` instance when its SOP UID and SHA-256 match the catalogue. A different file version returns `409`.
+
+Example requests after setting `API` and obtaining `TOKEN` from `/auth/login`:
+
+```bash
+curl -X POST "$API/studies/import" -H "Authorization: Bearer $TOKEN" -F "file=@study.zip;type=application/zip"
+curl -X POST "$API/instances/$SOP_UID/retry" -H "Authorization: Bearer $TOKEN" -F "file=@instance.dcm;type=application/dicom"
+curl -X POST "$API/admin/storage/reconcile" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}'
+# After reviewing a dry-run, replace OBJECT_ID with one reported orphan ID:
+curl -X POST "$API/admin/storage/reconcile" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"dry_run":false,"delete_orphan_ids":["OBJECT_ID"]}'
+```
+
+ADMIN can inspect the Compose cluster through `GET /admin/cluster/overview`; `GET /admin/cluster/datanodes` and `POST /admin/cluster/datanodes/refresh` show a fresh NameNode view. Each overview record identifies its source and collection time. Hadoop JMX supplies NameNode capacity, live/dead counts, block health and per-node heartbeat, block report, capacity and block count. Docker Engine supplies container state, health check, restarts, CPU and memory when available. MySQL and API health checks are reported separately. Unsupported, missing or stale values stay unavailable; the API does not discover physical or remote machines.
+
+DataNode lifecycle operations use a dedicated, opt-in Docker manager. Add a random token to your ignored local `.env` (do not use the blank example value), then start the manager:
+
+```bash
+openssl rand -hex 32
+# Store the generated value as DOCKER_MANAGER_TOKEN in .env
+docker compose --env-file .env -f infra/compose.yaml --profile cluster-management up -d --build --wait docker-manager
+```
+
+You can also start it from the development launcher with `./dev.sh manager`. The launcher checks that `DOCKER_MANAGER_TOKEN` is set in `.env` and that the configured host port is free. The manager remains opt-in and is not started by `./dev.sh all`.
+
+FastAPI reads the same `DOCKER_MANAGER_TOKEN` and calls the manager on `DOCKER_MANAGER_URL` (`http://127.0.0.1:19090` by default). `HDFS_MAX_DATANODES` limits the allowlisted slots (2–8; default 4), while `HDFS_REPLICATION_FACTOR` must match `dfs.replication` in `infra/hadoop/hdfs-site.xml` (2 by default). ADMIN-only routes are:
+
+- `POST /admin/cluster/datanodes`: starts the next free slot from DataNode 3 onward, with a dedicated persistent volume; the operation completes only after NameNode registration.
+- `POST /admin/cluster/datanodes/{node_id}/decommission`: checks that enough in-service nodes remain, uses `dfs.hosts.exclude` and `hdfs dfsadmin -refreshNodes`, waits for Hadoop's decommission report and safe block replication, then stops the container. It retains the volume.
+- `POST /admin/cluster/datanodes/{node_id}/recommission`: removes that node from the exclusion list, starts the same container and volume if needed, and waits for a live `In Service` state.
+- `GET /admin/cluster/operations/{operation_id}`: polls queued, running, completed, refused or failed status. Operation state is held in backend memory and is lost if FastAPI restarts.
+
+Every operation is serialized by both the backend and the manager. The manager creates only pinned Hadoop `3.4.3` DataNodes with fixed commands, Compose networking, and a unique volume. It has no endpoint for arbitrary containers or commands, and no route deletes volumes. An already provisioned but stopped DataNode can also be restarted for a failure demonstration with Compose. HDFS's `dfs.hosts.exclude` and `-refreshNodes` behavior follows the [Hadoop 3.4.3 HDFS users guide](https://hadoop.apache.org/docs/r3.4.3/hadoop-project-dist/hadoop-hdfs/HdfsUserGuide.html) and [DataNode administration guide](https://hadoop.apache.org/docs/r3.4.3/hadoop-project-dist/hadoop-hdfs/HdfsDataNodeAdminGuide.html).
+
+The Docker manager is bound to loopback and requires a separate token. It runs as the configured host UID/GID and gets only the Docker socket's supplemental group, so it can update the owned exclusion file without a permission-bypass capability. Set `DOCKER_MANAGER_UID`, `DOCKER_MANAGER_GID`, and `DOCKER_SOCKET_GID` in `.env` to match `id -u`, `id -g`, and the group ID from `stat -c '%g' /var/run/docker.sock` on your host. Its mounted Docker socket still grants broad control over the Docker host if the manager process is compromised; the route allowlist reduces ordinary API capabilities but is not a security boundary against a manager compromise. Keep the manager disabled when cluster administration is not being demonstrated, and do not expose port `19090` beyond localhost.
+
+ADMIN can call `POST /admin/storage/reconcile` with `{}` for a dry-run report of PENDING/FAILED rows, missing or hash-mismatched files, and unreferenced files under `/pacs`. Corrections require `"dry_run": false`. Each orphan gets an opaque `object_id`; to delete specific orphans, send `"delete_orphan_ids": ["<object_id from report>"]` together with `"dry_run": false`. Deletion is limited to currently listed paths below `/pacs`, and reconciliation is audited. A matching file may be marked `STORED`; missing or mismatched files may be marked `FAILED` only when correction is explicitly enabled. Unknown files are never deleted by default. Reports and audit details never expose physical HDFS paths.
 
 ## Backend structure
 
@@ -67,7 +111,9 @@ backend/
 tests/                   # Fast unit and opt-in integration tests
 ```
 
-`pydicom` validates and reads DICOM metadata; `python-multipart` supports Swagger file uploads. Instance file bytes are stored in HDFS, never in MySQL. WebHDFS errors return `503`; failed imports are logged and leave an instance row marked `FAILED` when the database remains available. WebHDFS redirects to the DataNode HTTP hostname, so Compose pins the advertised names and publishes those HTTP ports for a host-run backend.
+`pydicom` validates and reads DICOM metadata; `python-multipart` supports Swagger file uploads. Instance file bytes are stored in HDFS, never in MySQL. WebHDFS errors return `503`; failed imports are logged and leave an instance row marked `FAILED` when the database remains available. WebHDFS redirects to the DataNode HTTP hostname, so Compose pins the advertised names and publishes those HTTP ports for a host-run backend. The isolated `docker_manager/` service supplies the narrow, ADMIN-triggered DataNode lifecycle operations and Docker observations.
+
+The Docker manager is split by responsibility: `main.py` assembles the FastAPI app, `routes.py` defines its internal HTTP API, `docker_service.py` performs the fixed Docker/Hadoop operations, `security.py` validates tokens and serializes operations, `schemas.py` defines request bodies, and `config.py` holds the pinned image and environment settings.
 
 ## Authentication, roles and audit
 
@@ -95,32 +141,24 @@ Important authentication, account, catalogue, import, download, delete and failu
 
 ## Tests and CI
 
-Install the pinned development tools and run quick tests and lint from the repository root:
+Install the pinned development tools and run unit tests and lint from the repository root:
 
 ```bash
 python -m pip install -r backend/requirements-dev.txt
-ruff check backend tests
+ruff check backend docker_manager tests
 python -m pytest -m "not integration" -q
 ```
 
-Integration tests require both MySQL databases and HDFS to be running and migrated. They create only synthetic data:
+Integration tests require both MySQL databases, HDFS, and the opt-in Docker manager to be running and migrated. They create only synthetic data. Set the same random `DOCKER_MANAGER_TOKEN` for the API and Compose process, then start the manager before running them:
 
 ```bash
 docker compose --env-file .env -f infra/compose.yaml up -d --wait dbms1 dbms2 namenode datanode1 datanode2
+docker compose --env-file .env -f infra/compose.yaml --profile cluster-management up -d --build --wait docker-manager
 python -m alembic -c alembic.ini upgrade head
 RUN_INTEGRATION_TESTS=1 python -m pytest -m integration -q
 ```
 
-GitHub Actions runs lint, quick tests, Compose validation, backend image build, and integration tests. The integration job verifies `upgrade head`, `downgrade base`, and `upgrade head` against both fresh MySQL services. A version tag such as `v1.0.0` publishes `ghcr.io/<owner>/<repository>/backend` only after all CI jobs pass; no deployment target is configured.
-
-To recreate only the local MySQL schemas with the single initial migration, stop the backend and run:
-
-```bash
-python -m alembic -c alembic.ini downgrade base
-python -m alembic -c alembic.ini upgrade head
-```
-
-This removes MySQL tables and their rows. It does not remove Docker volumes or HDFS data. Do not run the downgrade if you need to keep local MySQL records.
+The integration suite covers ZIP import, retry, reconciliation and add → decommission → recommission against a real NameNode and Docker Engine. It leaves the newly created DataNode and its persistent volume in place. CI runs lint, unit tests, Compose validation, builds both images, and runs the integration lifecycle in an ephemeral runner; it does not downgrade schemas or remove volumes. A version tag such as `v1.0.0` publishes the backend image only after all jobs pass.
 
 ## Database schema and partitioning
 
@@ -164,11 +202,12 @@ To start one part only, pass its name:
 ./dev.sh hdfs
 ./dev.sh backend
 ./dev.sh front
+./dev.sh manager
 ./dev.sh status
 ./dev.sh stop
 ./dev.sh reset
 ```
 
-`status` shows the container status. Before starting Docker services, the launcher checks their published ports and stops with a message if a port is already occupied. `stop` stops the full stack if it was started with `./dev.sh`; otherwise, it stops the containers. It preserves their data volumes.
+`manager` starts the optional Docker Manager after you configure its token and host settings in `.env`. `status` includes its container status. Before starting Docker services, the launcher checks their published ports and stops with a message if a port is already occupied. `stop` stops the full stack if it was started with `./dev.sh`; otherwise, it stops the containers, including the optional manager. It preserves their data volumes.
 
 `reset` asks you to type `RESET`, then deletes and recreates the MySQL and HDFS volumes, reapplies the initial migration, and creates the admin account using `ADMIN_USERNAME` and `ADMIN_PASSWORD` from `.env`. This permanently erases all local database and HDFS data. It leaves the infrastructure running; start the backend with `./dev.sh backend`. Use `./dev.sh --help` to show the available options. When running an individual foreground mode (`backend` or `front`), press `Ctrl+C` in that terminal to stop it.

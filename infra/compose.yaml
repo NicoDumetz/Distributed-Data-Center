@@ -43,6 +43,7 @@ services:
     volumes:
       - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
       - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - ./hadoop/dfs.exclude:/opt/hadoop/etc/hadoop/dfs.exclude:ro
       - namenode_data:/tmp
     command: ["bash", "-c", "if [ ! -f /tmp/hadoop/dfs/name/current/VERSION ]; then hdfs namenode -format -nonInteractive; fi; exec hdfs namenode"]
     healthcheck:
@@ -88,9 +89,65 @@ services:
       namenode:
         condition: service_healthy
 
+  datanode3:
+    image: ghcr.io/apache/hadoop:3.4.3
+    hostname: datanode3
+    profiles: [extra-datanode]
+    environment:
+      HDFS_DATANODE_USER: hadoop
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      HADOOP_OPTS: -Ddfs.datanode.hostname=datanode3
+    ports:
+      - "${HDFS_DATANODE3_PORT:-19866}:9864"
+    volumes:
+      - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - datanode3_data:/tmp
+    command: ["hdfs", "datanode"]
+    depends_on:
+      namenode:
+        condition: service_healthy
+
+  docker-manager:
+    profiles: [cluster-management]
+    build:
+      context: ..
+      dockerfile: docker_manager/Dockerfile
+    environment:
+      DOCKER_MANAGER_TOKEN: ${DOCKER_MANAGER_TOKEN:-}
+      HDFS_MAX_DATANODES: ${HDFS_MAX_DATANODES:-4}
+      HDFS_REPLICATION_FACTOR: ${HDFS_REPLICATION_FACTOR:-2}
+      HDFS_CLUSTER_OPERATION_LOCK_SECONDS: ${HDFS_CLUSTER_OPERATION_LOCK_SECONDS:-360}
+      PYTHONDONTWRITEBYTECODE: "1"
+    ports:
+      - "127.0.0.1:${DOCKER_MANAGER_PORT:-19090}:19090"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    user: "${DOCKER_MANAGER_UID:-1000}:${DOCKER_MANAGER_GID:-1000}"
+    group_add:
+      - "${DOCKER_SOCKET_GID:-969}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./hadoop/core-site.xml:/manager/hadoop/core-site.xml:ro
+      - ./hadoop/hdfs-site.xml:/manager/hadoop/hdfs-site.xml:ro
+      - ./hadoop/dfs.exclude:/manager-config/dfs.exclude:rw
+    depends_on:
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:19090/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
 volumes:
   dbms1_data:
   dbms2_data:
   namenode_data:
   datanode1_data:
   datanode2_data:
+  datanode3_data:

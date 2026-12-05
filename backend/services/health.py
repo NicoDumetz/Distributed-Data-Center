@@ -55,7 +55,7 @@ def getReadiness() -> tuple[int, dict[str, object]]:
         webhdfs = {"status": "unavailable"}
     namenode, live_count = checkNameNode()
     datanodes = {
-        "status": "ok" if live_count == settings.expected_datanodes else "unavailable",
+        "status": "ok" if live_count is not None and live_count >= settings.expected_datanodes else "unavailable",
         "live": live_count,
         "expected": settings.expected_datanodes,
     }

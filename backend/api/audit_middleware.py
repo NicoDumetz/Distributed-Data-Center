@@ -31,6 +31,20 @@ def hashAuditTarget(value: str) -> str:
 
 
 def auditOperation(method: str, route: str) -> tuple[str, str] | None:
+    if route == "/studies/import" and method == "POST":
+        return "study.import", "study"
+    if route == "/instances/{sop_instance_uid}/retry" and method == "POST":
+        return "instance.retry", "instance"
+    if route == "/admin/storage/reconcile" and method == "POST":
+        return "storage.reconcile", "hdfs_storage"
+    if route == "/admin/cluster/datanodes/refresh" and method == "POST":
+        return "cluster.datanodes.refresh", "hdfs_cluster"
+    if route == "/admin/cluster/datanodes" and method == "POST":
+        return "cluster.datanode.add", "hdfs_cluster"
+    if route == "/admin/cluster/datanodes/{node_id}/decommission" and method == "POST":
+        return "cluster.datanode.decommission", "hdfs_cluster"
+    if route == "/admin/cluster/datanodes/{node_id}/recommission" and method == "POST":
+        return "cluster.datanode.recommission", "hdfs_cluster"
     if route == "/auth/login" and method == "POST":
         return "auth.login", "user"
     if route == "/instances/{sop_instance_uid}/file" and method == "GET":
@@ -85,6 +99,7 @@ async def writeAuditEvent(request: Request, operation: tuple[str, str], route: s
     }
     if status_code >= 400:
         details["error_type"] = f"http_{status_code}"
+    details.update({key: value for key, value in getattr(request.state, "audit_details", {}).items() if key in {"series_count", "instance_count", "imported_count", "duplicate_count", "failed_count", "dry_run", "delete_count", "result", "issue_count", "operation", "node_id"}})
     try:
         await run_in_threadpool(recordAudit, getattr(request.state, "user_id", None) or getattr(request.state, "audit_user_id", None), action, target_type, target_id, "SUCCESS" if status_code < 400 else "FAILURE", details)
     except Exception:

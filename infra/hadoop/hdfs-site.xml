@@ -13,6 +13,10 @@
     <value>2</value>
   </property>
   <property>
+    <name>dfs.hosts.exclude</name>
+    <value>/opt/hadoop/etc/hadoop/dfs.exclude</value>
+  </property>
+  <property>
     <name>dfs.webhdfs.enabled</name>
     <value>true</value>
   </property>

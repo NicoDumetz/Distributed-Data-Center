@@ -32,6 +32,7 @@ app = FastAPI(
         {"name": "studies", "description": "Authenticated examination catalogue; writes require ADMIN"},
         {"name": "series", "description": "Authenticated series catalogue; writes require ADMIN"},
         {"name": "instances", "description": "Authenticated import and download; deletion requires ADMIN"},
+        {"name": "admin", "description": "ADMIN-only cluster, storage and account operations"},
     ],
 )
 app.include_router(router)

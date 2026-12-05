@@ -25,6 +25,11 @@ def getWithIdentity(session: Session, uid: str) -> tuple[Instance, str, str, str
     return row
 
 
+def listAllWithIdentity(session: Session) -> list[tuple[Instance, str, str, str]]:
+    query = select(Instance, Series.study_instance_uid, Patient.issuer_of_patient_id, Patient.patient_code).join(Series, Instance.series_instance_uid == Series.series_instance_uid).join(Study, Series.study_instance_uid == Study.study_instance_uid).join(Patient, Study.patient_id == Patient.id)
+    return list(session.execute(query).all())
+
+
 def listInstances(session: Session, study_uid: str | None, series_uid: str | None, issuer: str | None, code: str | None, candidate_limit: int) -> tuple[list[tuple], int]:
     query = select(Instance, Series.study_instance_uid, Patient.issuer_of_patient_id, Patient.patient_code).join(Series, Instance.series_instance_uid == Series.series_instance_uid).join(Study, Series.study_instance_uid == Study.study_instance_uid).join(Patient, Study.patient_id == Patient.id)
     count_query = select(func.count()).select_from(Instance).join(Series, Instance.series_instance_uid == Series.series_instance_uid).join(Study, Series.study_instance_uid == Study.study_instance_uid).join(Patient, Study.patient_id == Patient.id)

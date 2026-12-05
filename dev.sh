@@ -9,7 +9,7 @@ STACK_PID_FILE="$ROOT_DIR/.dev-stack.pid"
 MODE="${1:-all}"
 
 usage() {
-    echo "Usage: ./dev.sh [all|db|hdfs|backend|front|stop|reset|status]"
+    echo "Usage: ./dev.sh [all|db|hdfs|backend|front|manager|stop|reset|status]"
 }
 
 compose() {
@@ -20,14 +20,22 @@ compose() {
     "${compose_command[@]}" "$@"
 }
 
+compose_manager() {
+    local -a compose_command=(docker compose -f "$ROOT_DIR/infra/compose.yaml" --profile cluster-management)
+    if [[ -f "$ROOT_DIR/.env" ]]; then
+        compose_command+=(--env-file "$ROOT_DIR/.env")
+    fi
+    "${compose_command[@]}" "$@"
+}
+
 check_ports() {
-    compose config --format json | python3 -c '
+    compose_manager config --format json | python3 -c '
 import json
 import socket
 import sys
 
 services = json.load(sys.stdin)["services"]
-env_keys = {"dbms1": "DBMS1_PORT", "dbms2": "DBMS2_PORT"}
+env_keys = {"dbms1": "DBMS1_PORT", "dbms2": "DBMS2_PORT", "docker-manager": "DOCKER_MANAGER_PORT"}
 name_node_ports = {9870: "HDFS_WEB_PORT", 8020: "HDFS_RPC_PORT"}
 data_node_ports = {"datanode1": "HDFS_DATANODE1_PORT", "datanode2": "HDFS_DATANODE2_PORT"}
 for service_name in sys.argv[1:]:
@@ -51,6 +59,15 @@ start_db() {
 start_hdfs() {
     check_ports namenode datanode1 datanode2
     compose up -d namenode datanode1 datanode2
+}
+
+start_manager() {
+    if [[ ! -f "$ROOT_DIR/.env" ]] || ! grep -Eq '^DOCKER_MANAGER_TOKEN=.{32,}$' "$ROOT_DIR/.env"; then
+        echo "Set a random DOCKER_MANAGER_TOKEN (at least 32 characters) in .env first; generate one with 'openssl rand -hex 32'." >&2
+        return 1
+    fi
+    check_ports docker-manager
+    compose_manager up -d --build --wait docker-manager
 }
 
 is_stack_running() {
@@ -78,7 +95,7 @@ stop_all() {
     fi
 
     rm -f "$STACK_PID_FILE"
-    compose down
+    compose_manager down
 }
 
 reset_all() {
@@ -104,7 +121,7 @@ reset_all() {
     if is_stack_running; then
         stop_all
     fi
-    compose down --volumes --remove-orphans
+    compose_manager down --volumes --remove-orphans
     compose up -d --wait
 
     if [[ ! -x "$VENV_DIR/bin/python" ]]; then
@@ -162,7 +179,7 @@ start_all() {
         if [[ -n "$FRONTEND_PID" ]]; then
             wait "$FRONTEND_PID" 2>/dev/null || true
         fi
-        docker compose -f "$ROOT_DIR/infra/compose.yaml" down
+        compose_manager down
         rm -f "$STACK_PID_FILE"
     }
 
@@ -197,7 +214,8 @@ case "$MODE" in
     hdfs) start_hdfs ;;
     backend) start_backend ;;
     front) start_front ;;
-    status) compose ps ;;
+    manager) start_manager ;;
+    status) compose_manager ps ;;
     stop) stop_all ;;
     reset) reset_all ;;
     -h|--help) usage ;;

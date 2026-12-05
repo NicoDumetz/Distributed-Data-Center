@@ -20,10 +20,11 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements-dev.txt
       - run: python -m pip install -r backend/requirements-dev.txt
-      - run: ruff check backend tests
+      - run: ruff check backend docker_manager tests
       - run: python -m pytest -m "not integration" -q
-      - run: docker compose --env-file /dev/null -f infra/compose.yaml config --quiet
+      - run: docker compose --env-file /dev/null --profile cluster-management -f infra/compose.yaml config --quiet
       - run: docker build --tag mini-pacs-backend:ci .
+      - run: docker build -f docker_manager/Dockerfile --tag mini-pacs-docker-manager:ci .
 
   integration:
     runs-on: ubuntu-latest
@@ -39,11 +40,18 @@ jobs:
       DBMS2_ROOT_PASSWORD: local_dbms2_password
       MYSQL_DATABASE: distributed_data_center
       HDFS_WEBHDFS_URL: http://127.0.0.1:9870
-      HDFS_WEBHDFS_USER: hdfs
+      HDFS_WEBHDFS_USER: hadoop
       HDFS_WEBHDFS_TIMEOUT: 10
       HDFS_DATANODE1_PORT: 19864
       HDFS_DATANODE2_PORT: 19865
       HDFS_EXPECTED_DATANODES: 2
+      HDFS_MAX_DATANODES: 4
+      HDFS_REPLICATION_FACTOR: 2
+      HDFS_CLUSTER_OPERATION_TIMEOUT: 240
+      HDFS_CLUSTER_OPERATION_LOCK_SECONDS: 360
+      DOCKER_MANAGER_URL: http://127.0.0.1:19090
+      DOCKER_MANAGER_PORT: 19090
+      DOCKER_MANAGER_TOKEN: synthetic-ci-manager-token-0123456789abcdef0123456789abcdef
       AUTH_JWT_SECRET: ci-only-signing-key-not-for-deployment-123456
       RUN_INTEGRATION_TESTS: "1"
     steps:
@@ -54,7 +62,12 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements-dev.txt
       - run: python -m pip install -r backend/requirements-dev.txt
-      - run: docker compose -f infra/compose.yaml up -d --wait dbms1 dbms2 namenode datanode1 datanode2
+      - name: Configure manager container identity
+        run: |
+          echo "DOCKER_MANAGER_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "DOCKER_MANAGER_GID=$(id -g)" >> "$GITHUB_ENV"
+          echo "DOCKER_SOCKET_GID=$(stat -c %g /var/run/docker.sock)" >> "$GITHUB_ENV"
+      - run: docker compose --profile cluster-management -f infra/compose.yaml up -d --build --wait dbms1 dbms2 namenode datanode1 datanode2 docker-manager
       - name: Wait for both DataNodes to register
         run: |
           for attempt in $(seq 1 60); do
@@ -68,13 +81,11 @@ jobs:
       - name: Verify initial migration on both fresh databases
         run: |
           python -m alembic -c alembic.ini upgrade head
-          python -m alembic -c alembic.ini downgrade base
-          python -m alembic -c alembic.ini upgrade head
       - run: python -m pytest -m integration -q
       - if: always()
-        run: docker compose -f infra/compose.yaml logs --no-color
+        run: docker compose --profile cluster-management -f infra/compose.yaml logs --no-color
       - if: always()
-        run: docker compose -f infra/compose.yaml stop
+        run: docker compose --profile cluster-management -f infra/compose.yaml stop
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

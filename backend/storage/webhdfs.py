@@ -15,6 +15,7 @@
 #
 # ===========================================================================
 
+from datetime import datetime, timezone
 import json
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -38,26 +39,117 @@ class WebHdfsStorage:
         self.base_url = settings.hdfs_webhdfs_url
         self.user = settings.hdfs_webhdfs_user
         self.timeout = settings.hdfs_webhdfs_timeout
-        self.data_nodes = {
-            "datanode1": ("localhost", settings.hdfs_datanode1_port),
-            "datanode2": ("localhost", settings.hdfs_datanode2_port),
-        }
+        configured_ports = {1: settings.hdfs_datanode1_port, 2: settings.hdfs_datanode2_port, 3: settings.hdfs_datanode3_port}
+        self.data_nodes = {f"datanode{number}": ("localhost", configured_ports.get(number, 19863 + number)) for number in range(1, settings.hdfs_max_datanodes + 1)}
         self.opener = build_opener(NoRedirectHandler())
 
     def health(self) -> None:
         self._request("GET", "/", {"op": "GETHOMEDIRECTORY"})
 
     def liveDataNodeCount(self) -> int:
-        jmx_query = urlencode({"qry": "Hadoop:service=NameNode,name=FSNamesystemState"})
         try:
-            with urlopen(f"{self.base_url}/jmx?{jmx_query}", timeout=self.timeout) as response:
-                beans = json.loads(response.read()).get("beans", [])
-            live_count = beans[0].get("NumLiveDataNodes") if beans else None
+            live_count = self._jmxBean("Hadoop:service=NameNode,name=FSNamesystemState").get("NumLiveDataNodes")
             if not isinstance(live_count, int) or live_count < 0:
                 raise ValueError("NameNode JMX omitted NumLiveDataNodes")
             return live_count
         except (OSError, URLError, ValueError, TypeError) as error:
             raise ServiceUnavailable("Could not read live DataNode count from NameNode JMX") from error
+
+    def listDataNodes(self) -> dict[str, dict[str, object]]:
+        try:
+            info = self._jmxBean("Hadoop:service=NameNode,name=NameNodeInfo")
+            live_nodes = json.loads(info["LiveNodes"])
+            if not isinstance(live_nodes, dict):
+                raise ValueError("NameNode JMX omitted LiveNodes")
+            dead_nodes = json.loads(info.get("DeadNodes", "{}"))
+            decommissioned_nodes = json.loads(info.get("DecomNodes", "{}"))
+            result = {name: {**node, "available": True} for name, node in live_nodes.items()}
+            result.update({name: {**node, "available": False, "adminState": "Dead"} for name, node in dead_nodes.items()})
+            result.update({name: {**node, "available": name in live_nodes, "adminState": node.get("adminState", "Decommissioned")} for name, node in decommissioned_nodes.items()})
+            return result
+        except (OSError, URLError, ValueError, TypeError, KeyError) as error:
+            raise ServiceUnavailable("Could not read DataNodes from NameNode JMX") from error
+
+    def nameNodeMetrics(self) -> dict[str, object]:
+        state = self._jmxBean("Hadoop:service=NameNode,name=FSNamesystemState")
+        info = self._jmxBean("Hadoop:service=NameNode,name=NameNodeInfo")
+        values = {
+            "capacity_total_bytes": self._optionalInt(state.get("CapacityTotal")),
+            "capacity_used_bytes": self._optionalInt(state.get("CapacityUsed")),
+            "capacity_remaining_bytes": self._optionalInt(state.get("CapacityRemaining")),
+            "live_datanodes": self._optionalInt(state.get("NumLiveDataNodes")),
+            "dead_datanodes": self._optionalInt(state.get("NumDeadDataNodes")),
+            "under_replicated_blocks": self._optionalInt(state.get("UnderReplicatedBlocks")),
+            "missing_blocks": self._optionalInt(info.get("NumberOfMissingBlocks")),
+            "pending_replication_blocks": self._optionalInt(state.get("PendingReplicationBlocks")),
+            "total_blocks": self._optionalInt(info.get("TotalBlocks")),
+            "safe_mode": str(info.get("Safemode", "")),
+        }
+        values["status"] = "ok" if all(value is not None for key, value in values.items() if key != "safe_mode") else "partial"
+        values["observed_at"] = datetime.now(timezone.utc)
+        return values
+
+    def dataNodeMetrics(self, node_name: str) -> dict[str, object]:
+        hostname = node_name.split(":", 1)[0]
+        target = self.data_nodes.get(hostname)
+        if target is None:
+            return {"status": "unavailable", "observed_at": None}
+        host, port = target
+        try:
+            with urlopen(f"http://{host}:{port}/jmx", timeout=self.timeout) as response:
+                beans = json.loads(response.read()).get("beans", [])
+            datasets = [bean for bean in beans if bean.get("name", "").startswith("Hadoop:service=DataNode,name=FSDatasetState-")]
+            if not datasets:
+                datasets = [bean for bean in beans if bean.get("name") == "Hadoop:service=DataNode,name=FSDatasetState"]
+            if not datasets:
+                return {"status": "unavailable", "observed_at": datetime.now(timezone.utc)}
+            values = {key: sum(self._optionalInt(bean.get(source)) for bean in datasets) if all(self._optionalInt(bean.get(source)) is not None for bean in datasets) else None for key, source in {"capacity_bytes": "Capacity", "used_bytes": "DfsUsed", "remaining_bytes": "Remaining"}.items()}
+            values.update({"status": "ok" if all(value is not None for value in values.values()) else "partial", "observed_at": datetime.now(timezone.utc)})
+            return values
+        except (OSError, URLError, ValueError, TypeError) as error:
+            return {"status": "unavailable", "observed_at": datetime.now(timezone.utc), "error_type": type(error).__name__}
+
+    def _jmxBean(self, query: str) -> dict[str, object]:
+        encoded = urlencode({"qry": query})
+        with urlopen(f"{self.base_url}/jmx?{encoded}", timeout=self.timeout) as response:
+            beans = json.loads(response.read()).get("beans", [])
+        if not beans:
+            raise ValueError(f"NameNode JMX did not return {query}")
+        return beans[0]
+
+    def _optionalInt(self, value: object) -> int | None:
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def listPacsFiles(self) -> set[str]:
+        pending, files = ["/pacs"], set()
+        while pending:
+            path = pending.pop()
+            try:
+                payload = json.loads(self._request("GET", path, {"op": "LISTSTATUS"}))
+            except HdfsFileNotFound:
+                continue
+            statuses = payload.get("FileStatuses", payload.get("FileStatus", {})).get("FileStatus", [])
+            for item in statuses:
+                child = f"{path.rstrip('/')}/{item['pathSuffix']}"
+                if item.get("type") == "DIRECTORY":
+                    pending.append(child)
+                else:
+                    files.add(child)
+        return files
+
+    def readDataNodeSnapshot(self) -> tuple[datetime, list[dict[str, object]]]:
+        timestamp = datetime.now(timezone.utc)
+        live_nodes = self.listDataNodes()
+        nodes = []
+        for name, node in sorted(live_nodes.items()):
+            state = str(node.get("adminState", "In Service" if node.get("available") else "Dead"))
+            address = str(node.get("xferaddr", node.get("infoAddr", name)))
+            metrics = self.dataNodeMetrics(name) if node.get("available") else {"status": "unavailable", "observed_at": None}
+            nodes.append({"name": name, "address": address, "state": state, "available": bool(node.get("available")), "block_count": self._optionalInt(node.get("numBlocks")), "last_heartbeat_seconds": self._optionalInt(node.get("lastContact")), "last_block_report": str(node.get("lastBlockReport")) if node.get("lastBlockReport") is not None else None, "hadoop_metrics": metrics, "hadoop_metrics_status": metrics["status"]})
+        return timestamp, nodes
 
     def put(self, path: str, content: bytes) -> None:
         url = self._url(path, {"op": "CREATE", "overwrite": "true"})
