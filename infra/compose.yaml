@@ -58,6 +58,9 @@ services:
     environment:
       HDFS_DATANODE_USER: hadoop
       HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      HADOOP_OPTS: -Ddfs.datanode.hostname=datanode1
+    ports:
+      - "${HDFS_DATANODE1_PORT:-19864}:9864"
     volumes:
       - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
       - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
@@ -73,6 +76,9 @@ services:
     environment:
       HDFS_DATANODE_USER: hadoop
       HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      HADOOP_OPTS: -Ddfs.datanode.hostname=datanode2
+    ports:
+      - "${HDFS_DATANODE2_PORT:-19865}:9864"
     volumes:
       - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
       - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro

@@ -29,6 +29,7 @@ import sys
 services = json.load(sys.stdin)["services"]
 env_keys = {"dbms1": "DBMS1_PORT", "dbms2": "DBMS2_PORT"}
 name_node_ports = {9870: "HDFS_WEB_PORT", 8020: "HDFS_RPC_PORT"}
+data_node_ports = {"datanode1": "HDFS_DATANODE1_PORT", "datanode2": "HDFS_DATANODE2_PORT"}
 for service_name in sys.argv[1:]:
     for port_config in services[service_name].get("ports", []):
         port = int(port_config["published"])
@@ -36,7 +37,7 @@ for service_name in sys.argv[1:]:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                 listener.bind(("0.0.0.0", port))
         except OSError:
-            env_key = env_keys.get(service_name, name_node_ports.get(port, "HDFS_WEB_PORT"))
+            env_key = env_keys.get(service_name, data_node_ports.get(service_name, name_node_ports.get(port, "HDFS_WEB_PORT")))
             print(f"Port {port} for {service_name} is already in use. Change {env_key} in .env or stop the process using it.", file=sys.stderr)
             sys.exit(1)
 '
@@ -48,7 +49,7 @@ start_db() {
 }
 
 start_hdfs() {
-    check_ports namenode
+    check_ports namenode datanode1 datanode2
     compose up -d namenode datanode1 datanode2
 }
 
@@ -104,7 +105,7 @@ start_all() {
         echo "The development stack is already running. Use './dev.sh stop' to stop it." >&2
         return 1
     fi
-    check_ports dbms1 dbms2 namenode
+    check_ports dbms1 dbms2 namenode datanode1 datanode2
     rm -f "$STACK_PID_FILE"
     printf '%s\n' "$$" > "$STACK_PID_FILE"
 

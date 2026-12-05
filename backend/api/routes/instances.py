@@ -1,0 +1,55 @@
+# ===========================================================================
+#
+# ████████╗███████╗██╗███╗   ██╗ ██████╗ ██╗  ██╗██╗   ██╗ █████╗
+# ╚══██╔══╝██╔════╝██║████╗  ██║██╔════╝ ██║  ██║██║   ██║██╔══██╗
+#    ██║   ███████╗██║██╔██╗ ██║██║  ███╗███████║██║   ██║███████║
+#    ██║   ╚════██║██║██║╚██╗██║██║   ██║██╔══██║██║   ██║██╔══██║
+#    ██║   ███████║██║██║ ╚████║╚██████╔╝██║  ██║╚██████╔╝██║  ██║
+#    ╚═╝   ╚══════╝╚═╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝
+#
+# File        : instances.py
+# Project     : Distributed-Data-Center
+# Author      : Nicolas Dumetz
+#
+# Created     : Saturday December 05 2026
+#
+# ===========================================================================
+
+from fastapi import APIRouter, File, Query, Response, UploadFile, status
+from fastapi.responses import Response as FileResponse
+from backend.schemas.common import Page
+from backend.schemas.instances import InstanceDetailResponse, InstanceListItem, InstanceUploadResponse
+from backend.services.instances import MAX_UPLOAD_BYTES, createInstance, deleteInstance, getInstance, getInstanceFile, listInstancePage
+
+router = APIRouter(tags=["instances"])
+
+
+@router.post("/instances", response_model=InstanceUploadResponse, status_code=status.HTTP_201_CREATED, summary="Import a DICOM file", description="Validates a DICOM Part 10 file up to 256 MiB, extracts metadata, stores it in HDFS and records it in the selected fragment. If IssuerOfPatientID is absent, DICOM_DEFAULT_ISSUER is used. Re-uploading the same SOP UID and file hash is idempotent. This endpoint has no PUT operation because DICOM metadata is extracted from the file.", responses={200: {"model": InstanceUploadResponse, "description": "The same SOP Instance UID and file hash were already stored"}, 409: {"description": "SOP Instance UID exists with different content"}, 422: {"description": "Invalid DICOM file or missing required attributes"}, 503: {"description": "HDFS is unavailable"}})
+async def uploadInstanceRoute(response: Response, file: UploadFile = File(description="DICOM Part 10 file")) -> InstanceUploadResponse:
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    result = createInstance(content)
+    if result.already_existed and response is not None:
+        response.status_code = status.HTTP_200_OK
+    return result
+
+
+@router.get("/instances", response_model=Page[InstanceListItem], summary="List instances globally", description="Lists instance metadata across both fragments; patient identity filters must be supplied together.")
+def listInstancesRoute(study_instance_uid: str | None = Query(default=None), series_instance_uid: str | None = Query(default=None), issuer_of_patient_id: str | None = Query(default=None), patient_code: str | None = Query(default=None), offset: int = Query(default=0, ge=0, le=10000), limit: int = Query(default=20, ge=1, le=100)) -> Page[InstanceListItem]:
+    return listInstancePage(study_instance_uid, series_instance_uid, issuer_of_patient_id, patient_code, offset, limit)
+
+
+@router.get("/instances/{sop_instance_uid}", response_model=InstanceDetailResponse, summary="Get DICOM instance metadata", responses={404: {"description": "Instance not found"}})
+def getInstanceRoute(sop_instance_uid: str) -> InstanceDetailResponse:
+    return getInstance(sop_instance_uid)
+
+
+@router.get("/instances/{sop_instance_uid}/file", summary="Download a DICOM file", responses={200: {"content": {"application/dicom": {"schema": {"type": "string", "format": "binary"}}}}, 404: {"description": "Instance not found"}, 503: {"description": "The file is not available from HDFS"}})
+def getInstanceFileRoute(sop_instance_uid: str) -> FileResponse:
+    content, uid = getInstanceFile(sop_instance_uid)
+    return FileResponse(content=content, media_type="application/dicom", headers={"Content-Disposition": f'attachment; filename="{uid}.dcm"'})
+
+
+@router.delete("/instances/{sop_instance_uid}", status_code=status.HTTP_204_NO_CONTENT, summary="Delete an instance and its HDFS file", responses={404: {"description": "Instance not found"}, 503: {"description": "The deletion could not be completed"}})
+def deleteInstanceRoute(sop_instance_uid: str) -> Response:
+    deleteInstance(sop_instance_uid)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
