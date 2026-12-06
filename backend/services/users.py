@@ -19,18 +19,18 @@ from sqlalchemy.exc import IntegrityError
 from backend.core.errors import AuthenticationFailed, DuplicateResource, InvalidRequest, ResourceNotFound
 from backend.core.security import DUMMY_PASSWORD_HASH, createAccessToken, hashPassword, verifyPassword
 from backend.db.connection import openGlobalSession
-from backend.db.models import User
+from backend.db.models import Account
 from backend.db.repositories.users import countActiveAdmins, deleteUser as deleteUserRow, getUserById as findUserById, getUserByUsername, insertUser, listUsers as listUserRows, updateUser as updateUserRow
 from backend.schemas.common import Page
 from backend.schemas.users import UserCreate, UserResponse, UserUpdate
 from backend.services.pagination import createPage, validatePage
 
 
-def toUserResponse(user: User) -> UserResponse:
+def toUserResponse(user: Account) -> UserResponse:
     return UserResponse(username=user.username, role=user.role, is_active=user.is_active, created_at=user.created_at, updated_at=user.updated_at)
 
 
-def authenticateUser(username: str, password: str) -> tuple[User, str, int]:
+def authenticateUser(username: str, password: str) -> tuple[Account, str, int]:
     with openGlobalSession() as session:
         user = getUserByUsername(session, username)
         if user is None:
@@ -42,7 +42,7 @@ def authenticateUser(username: str, password: str) -> tuple[User, str, int]:
         return user, token, expires_in
 
 
-def getUserById(user_id: int) -> User | None:
+def getUserById(user_id: int) -> Account | None:
     with openGlobalSession() as session:
         return findUserById(session, user_id)
 

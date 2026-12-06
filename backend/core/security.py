@@ -11,7 +11,7 @@ from backend.core.errors import ServiceUnavailable
 PASSWORD_ITERATIONS = 600000
 PASSWORD_SALT_BYTES = 16
 DUMMY_PASSWORD_HASH = "pbkdf2_sha256$600000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-TOKEN_ISSUER = "mini-pacs"
+TOKEN_ISSUER = "distributed-data-center"
 
 
 class InvalidToken(ValueError):

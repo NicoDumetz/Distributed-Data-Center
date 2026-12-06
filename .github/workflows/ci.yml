@@ -23,6 +23,8 @@ jobs:
       - run: ruff check backend docker_manager tests
       - run: python -m pytest -m "not integration" -q
       - run: docker compose --env-file /dev/null --profile cluster-management -f infra/compose.yaml config --quiet
+      - run: docker compose --env-file /dev/null -p dc2 -f infra/compose.dc2.yaml config --quiet
+      - run: docker compose --env-file /dev/null --profile dbms-expansion --profile dbms-standby -f infra/compose.yaml config --quiet
       - run: docker build --tag mini-pacs-backend:ci .
       - run: docker build -f docker_manager/Dockerfile --tag mini-pacs-docker-manager:ci .
 
@@ -38,6 +40,27 @@ jobs:
       DBMS2_PORT: 3307
       DBMS2_USER: root
       DBMS2_ROOT_PASSWORD: local_dbms2_password
+      MYSQL_REPLICATION_USER: replicator
+      MYSQL_REPLICATION_PASSWORD: synthetic_replication_password
+      DBMS1_STANDBY_HOST: 127.0.0.1
+      DBMS1_STANDBY_PORT: 3318
+      DBMS1_STANDBY_ROOT_PASSWORD: local_dbms1_standby_password
+      DBMS2_STANDBY_HOST: 127.0.0.1
+      DBMS2_STANDBY_PORT: 3319
+      DBMS2_STANDBY_ROOT_PASSWORD: local_dbms2_standby_password
+      DBMS3_HOST: 127.0.0.1
+      DBMS3_PORT: 3309
+      DBMS3_ROOT_PASSWORD: local_dbms3_password
+      DC2_DBMS1_HOST: 127.0.0.1
+      DC2_DBMS1_PORT: 3310
+      DC2_DBMS1_ROOT_PASSWORD: local_dc2_dbms1_password
+      DC2_DBMS2_HOST: 127.0.0.1
+      DC2_DBMS2_PORT: 3311
+      DC2_DBMS2_ROOT_PASSWORD: local_dc2_dbms2_password
+      DC2_HDFS_WEBHDFS_URL: http://127.0.0.1:19870
+      DC2_HDFS_DATANODE1_PORT: 29864
+      DC2_HDFS_DATANODE2_PORT: 29865
+      DC_MIGRATION_MAX_FILE_BYTES: 134217728
       MYSQL_DATABASE: distributed_data_center
       HDFS_WEBHDFS_URL: http://127.0.0.1:9870
       HDFS_WEBHDFS_USER: hadoop
@@ -49,9 +72,6 @@ jobs:
       HDFS_REPLICATION_FACTOR: 2
       HDFS_CLUSTER_OPERATION_TIMEOUT: 240
       HDFS_CLUSTER_OPERATION_LOCK_SECONDS: 360
-      DOCKER_MANAGER_URL: http://127.0.0.1:19090
-      DOCKER_MANAGER_PORT: 19090
-      DOCKER_MANAGER_TOKEN: synthetic-ci-manager-token-0123456789abcdef0123456789abcdef
       AUTH_JWT_SECRET: ci-only-signing-key-not-for-deployment-123456
       RUN_INTEGRATION_TESTS: "1"
     steps:
@@ -62,30 +82,66 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements-dev.txt
       - run: python -m pip install -r backend/requirements-dev.txt
-      - name: Configure manager container identity
+      - name: Start primary DBMS, standbys, expansion DBMS and HDFS
+        run: docker compose --profile dbms-expansion --profile dbms-standby -f infra/compose.yaml up -d --wait dbms1 dbms2 dbms3 dbms1-standby dbms2-standby namenode datanode1 datanode2
+      - name: Start the independent destination data center
+        run: docker compose -p dc2 -f infra/compose.dc2.yaml up -d --wait
+      - name: Wait for source and destination DataNodes and standbys
         run: |
-          echo "DOCKER_MANAGER_UID=$(id -u)" >> "$GITHUB_ENV"
-          echo "DOCKER_MANAGER_GID=$(id -g)" >> "$GITHUB_ENV"
-          echo "DOCKER_SOCKET_GID=$(stat -c %g /var/run/docker.sock)" >> "$GITHUB_ENV"
-      - run: docker compose --profile cluster-management -f infra/compose.yaml up -d --build --wait dbms1 dbms2 namenode datanode1 datanode2 docker-manager
-      - name: Wait for both DataNodes to register
-        run: |
-          for attempt in $(seq 1 60); do
-            if curl --fail --silent 'http://127.0.0.1:9870/jmx?qry=Hadoop%3Aservice%3DNameNode%2Cname%3DFSNamesystemState' | grep -Eq '"NumLiveDataNodes"[[:space:]]*:[[:space:]]*2'; then
-              exit 0
+          set -euo pipefail
+          for endpoint in http://127.0.0.1:9870 http://127.0.0.1:19870; do
+            ready=0
+            for attempt in $(seq 1 150); do
+              if python -c 'import json,sys,urllib.request
+          try:
+              d=json.load(urllib.request.urlopen(sys.argv[1] + "/jmx?qry=Hadoop%3Aservice%3DNameNode%2Cname%3DFSNamesystemState", timeout=3))
+              sys.exit(0 if any(b.get("NumLiveDataNodes") == 2 for b in d.get("beans", [])) else 1)
+          except Exception:
+              sys.exit(1)' "$endpoint"; then
+                ready=1
+                break
+              fi
+              if (( attempt % 15 == 0 )); then echo "Waiting for two live DataNodes at $endpoint ($attempt/150)"; fi
+              sleep 2
+            done
+            if [ "$ready" -ne 1 ]; then
+              echo "NameNode at $endpoint did not report two live DataNodes" >&2
+              curl --silent "$endpoint/jmx?qry=Hadoop%3Aservice%3DNameNode%2Cname%3DFSNamesystemState" || true
+              if [ "$endpoint" = http://127.0.0.1:9870 ]; then
+                docker compose --profile dbms-expansion --profile dbms-standby -f infra/compose.yaml logs --no-color namenode datanode1 datanode2
+              else
+                docker compose -p dc2 -f infra/compose.dc2.yaml logs --no-color namenode datanode1 datanode2
+              fi
+              exit 1
             fi
-            sleep 2
           done
-          echo "NameNode did not report two live DataNodes" >&2
-          exit 1
+          for service in dbms1-standby dbms2-standby; do
+            ready=0
+            for attempt in $(seq 1 90); do
+              if docker compose --profile dbms-standby -f infra/compose.yaml exec -T "$service" sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -Nse "SELECT (SELECT COUNT(*) FROM performance_schema.replication_connection_status WHERE SERVICE_STATE = '\''ON'\'') + (SELECT COUNT(*) FROM performance_schema.replication_applier_status_by_coordinator WHERE SERVICE_STATE = '\''ON'\'')"' 2>/dev/null | grep -qx 2; then
+                ready=1
+                break
+              fi
+              sleep 2
+            done
+            if [ "$ready" -ne 1 ]; then
+              echo "$service did not report running MySQL replication threads" >&2
+              docker compose --profile dbms-standby -f infra/compose.yaml logs --no-color "$service"
+              exit 1
+            fi
+          done
       - name: Verify initial migration on both fresh databases
         run: |
           python -m alembic -c alembic.ini upgrade head
       - run: python -m pytest -m integration -q
       - if: always()
-        run: docker compose --profile cluster-management -f infra/compose.yaml logs --no-color
+        run: |
+          docker compose --profile dbms-expansion --profile dbms-standby -f infra/compose.yaml logs --no-color
+          docker compose -p dc2 -f infra/compose.dc2.yaml logs --no-color
       - if: always()
-        run: docker compose --profile cluster-management -f infra/compose.yaml stop
+        run: |
+          docker compose --profile dbms-expansion --profile dbms-standby -f infra/compose.yaml stop || true
+          docker compose -p dc2 -f infra/compose.dc2.yaml stop || true
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

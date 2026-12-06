@@ -9,7 +9,7 @@ STACK_PID_FILE="$ROOT_DIR/.dev-stack.pid"
 MODE="${1:-all}"
 
 usage() {
-    echo "Usage: ./dev.sh [all|db|hdfs|backend|front|manager|stop|reset|status]"
+    echo "Usage: ./dev.sh [all|db|hdfs|dbms3|standby|backend|front|manager|stop|reset|status]"
 }
 
 compose() {
@@ -21,7 +21,7 @@ compose() {
 }
 
 compose_manager() {
-    local -a compose_command=(docker compose -f "$ROOT_DIR/infra/compose.yaml" --profile cluster-management)
+    local -a compose_command=(docker compose -f "$ROOT_DIR/infra/compose.yaml" --profile cluster-management --profile dbms-expansion --profile dbms-standby)
     if [[ -f "$ROOT_DIR/.env" ]]; then
         compose_command+=(--env-file "$ROOT_DIR/.env")
     fi
@@ -35,7 +35,7 @@ import socket
 import sys
 
 services = json.load(sys.stdin)["services"]
-env_keys = {"dbms1": "DBMS1_PORT", "dbms2": "DBMS2_PORT", "docker-manager": "DOCKER_MANAGER_PORT"}
+env_keys = {"dbms1": "DBMS1_PORT", "dbms2": "DBMS2_PORT", "dbms3": "DBMS3_PORT", "dbms1-standby": "DBMS1_STANDBY_PORT", "dbms2-standby": "DBMS2_STANDBY_PORT", "docker-manager": "DOCKER_MANAGER_PORT"}
 name_node_ports = {9870: "HDFS_WEB_PORT", 8020: "HDFS_RPC_PORT"}
 data_node_ports = {"datanode1": "HDFS_DATANODE1_PORT", "datanode2": "HDFS_DATANODE2_PORT"}
 for service_name in sys.argv[1:]:
@@ -59,6 +59,16 @@ start_db() {
 start_hdfs() {
     check_ports namenode datanode1 datanode2
     compose up -d namenode datanode1 datanode2
+}
+
+startExpansionDbms() {
+    check_ports dbms3
+    compose_manager up -d --wait dbms3
+}
+
+startStandbys() {
+    check_ports dbms1-standby dbms2-standby
+    compose_manager up -d --wait dbms1-standby dbms2-standby
 }
 
 start_manager() {
@@ -231,6 +241,8 @@ case "$MODE" in
     all) start_all ;;
     db) start_db ;;
     hdfs) start_hdfs ;;
+    dbms3) startExpansionDbms ;;
+    standby) startStandbys ;;
     backend) start_backend ;;
     front) start_front ;;
     manager) start_manager ;;

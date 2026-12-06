@@ -38,5 +38,5 @@ def test_auditDetailsExcludeSecrets(monkeypatch):
     monkeypatch.setattr("backend.services.audit.insertAudit", fakeInsert)
     assert recordAudit(7, "auth.login", "user", "hashed", "SUCCESS", {"method": "POST", "password": "do-not-save", "token": "do-not-save"})
     assert saved == {"method": "POST"}
-    assert recordAudit(7, "study.import", "study", "hashed", "SUCCESS", {"imported_count": 2, "patient_code": "do-not-save", "hdfs_path": "/do-not-save"})
-    assert saved == {"method": "POST", "imported_count": 2}
+    assert recordAudit(7, "article.create", "article", "hashed", "SUCCESS", {"article_count": 2, "name": "do-not-save", "hdfs_path": "/do-not-save"})
+    assert saved == {"method": "POST", "article_count": 2}

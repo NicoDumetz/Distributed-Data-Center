@@ -20,7 +20,7 @@ from backend.db.connection import openGlobalSession
 from backend.db.repositories.audit import insertAudit
 
 logger = logging.getLogger(__name__)
-ALLOWED_DETAIL_KEYS = {"method", "route", "status_code", "duration_ms", "error_type", "series_count", "instance_count", "imported_count", "duplicate_count", "failed_count", "dry_run", "delete_count", "result", "issue_count", "operation", "node_id"}
+ALLOWED_DETAIL_KEYS = {"method", "route", "status_code", "duration_ms", "error_type", "dry_run", "result", "operation", "node_id", "article_count", "read_count", "copies_created"}
 
 
 def recordAudit(user_id: int | None, action: str, target_type: str | None, target_id: str | None, result: str, details: dict[str, object]) -> bool:

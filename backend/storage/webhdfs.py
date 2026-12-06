@@ -123,8 +123,8 @@ class WebHdfsStorage:
         except (TypeError, ValueError):
             return None
 
-    def listPacsFiles(self) -> set[str]:
-        pending, files = ["/pacs"], set()
+    def listFiles(self, root: str) -> set[str]:
+        pending, files = [root], set()
         while pending:
             path = pending.pop()
             try:
@@ -139,6 +139,10 @@ class WebHdfsStorage:
                 else:
                     files.add(child)
         return files
+
+    def clusterIdentity(self) -> tuple[str | None, str | None]:
+        info = self._jmxBean("Hadoop:service=NameNode,name=NameNodeInfo")
+        return info.get("ClusterId"), info.get("BlockPoolId")
 
     def readDataNodeSnapshot(self) -> tuple[datetime, list[dict[str, object]]]:
         timestamp = datetime.now(timezone.utc)
@@ -155,6 +159,9 @@ class WebHdfsStorage:
         url = self._url(path, {"op": "CREATE", "overwrite": "true"})
         redirect = self._redirect("PUT", url)
         self._send("PUT", self._localDataNodeUrl(redirect), content)
+
+    def mkdirs(self, path: str) -> None:
+        self._request("PUT", path, {"op": "MKDIRS"})
 
     def read(self, path: str) -> bytes:
         url = self._url(path, {"op": "OPEN"})
@@ -173,6 +180,10 @@ class WebHdfsStorage:
             return True
         except HdfsFileNotFound:
             return False
+
+    def fileLength(self, path: str) -> int:
+        payload = json.loads(self._request("GET", path, {"op": "GETFILESTATUS"}))
+        return int(payload["FileStatus"]["length"])
 
     def delete(self, path: str) -> None:
         try:

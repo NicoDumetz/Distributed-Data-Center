@@ -18,7 +18,7 @@
 from fastapi import APIRouter, Depends, Request
 from backend.api.dependencies import getCurrentUser
 from backend.core.errors import AuthenticationFailed
-from backend.db.models import User
+from backend.db.models import Account
 from backend.schemas.auth import LoginRequest, TokenResponse
 from backend.schemas.users import UserResponse
 from backend.services.users import authenticateUser, toUserResponse
@@ -38,5 +38,5 @@ def login(payload: LoginRequest, request: Request) -> TokenResponse:
 
 
 @router.get("/me", response_model=UserResponse, summary="Get the current account")
-def getCurrentProfile(user: User = Depends(getCurrentUser)) -> UserResponse:
+def getCurrentProfile(user: Account = Depends(getCurrentUser)) -> UserResponse:
     return toUserResponse(user)

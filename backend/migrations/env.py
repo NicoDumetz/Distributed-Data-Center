@@ -17,10 +17,10 @@
 
 from alembic import context
 from backend.db.connection import getEngine
-from backend.db.models import Base
+import backend.db.course_models as course_models
 from backend.db.sharding import DatabaseFragment
 
-target_metadata = Base.metadata
+target_metadata = course_models.Base.metadata
 
 
 def runMigrationsOnline() -> None:

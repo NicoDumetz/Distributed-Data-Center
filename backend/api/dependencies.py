@@ -20,13 +20,13 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.exc import SQLAlchemyError
 from backend.core.errors import ServiceUnavailable
 from backend.core.security import InvalidToken, readAccessToken
-from backend.db.models import User
+from backend.db.models import Account
 from backend.services.users import getUserById
 
 bearerScheme = HTTPBearer(auto_error=False)
 
 
-def getCurrentUser(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearerScheme)) -> User:
+def getCurrentUser(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearerScheme)) -> Account:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=401, detail="Authentication required", headers={"WWW-Authenticate": "Bearer"})
     try:
@@ -43,7 +43,7 @@ def getCurrentUser(request: Request, credentials: HTTPAuthorizationCredentials |
 
 
 def requireRoles(*roles: str):
-    def checkRole(user: User = Depends(getCurrentUser)) -> User:
+    def checkRole(user: Account = Depends(getCurrentUser)) -> Account:
         if user.role not in roles:
             raise HTTPException(status_code=403, detail="Insufficient permissions")
         return user

@@ -4,10 +4,14 @@ services:
     environment:
       MYSQL_ROOT_PASSWORD: ${DBMS1_ROOT_PASSWORD:-local_dbms1_password}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-distributed_data_center}
+      MYSQL_REPLICATION_USER: ${MYSQL_REPLICATION_USER:-replicator}
+      MYSQL_REPLICATION_PASSWORD: ${MYSQL_REPLICATION_PASSWORD:-local_replication_password}
+    command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
     ports:
       - "${DBMS1_PORT:-3306}:3306"
     volumes:
       - dbms1_data:/var/lib/mysql
+      - ./mysql/create_replication_user.sh:/docker-entrypoint-initdb.d/10-create-replication-user.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
       interval: 5s
@@ -20,10 +24,14 @@ services:
     environment:
       MYSQL_ROOT_PASSWORD: ${DBMS2_ROOT_PASSWORD:-local_dbms2_password}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-distributed_data_center}
+      MYSQL_REPLICATION_USER: ${MYSQL_REPLICATION_USER:-replicator}
+      MYSQL_REPLICATION_PASSWORD: ${MYSQL_REPLICATION_PASSWORD:-local_replication_password}
+    command: ["--server-id=2", "--log-bin=mysql-bin", "--binlog-format=ROW", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
     ports:
       - "${DBMS2_PORT:-3307}:3306"
     volumes:
       - dbms2_data:/var/lib/mysql
+      - ./mysql/create_replication_user.sh:/docker-entrypoint-initdb.d/10-create-replication-user.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
       interval: 5s
@@ -144,6 +152,63 @@ services:
       timeout: 3s
       retries: 5
 
+  dbms1-standby:
+    image: mysql:8.4
+    profiles: [dbms-standby]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DBMS1_STANDBY_ROOT_PASSWORD:-local_dbms1_standby_password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-distributed_data_center}
+      MYSQL_SOURCE_HOST: dbms1
+      MYSQL_SOURCE_ROOT_PASSWORD: ${DBMS1_ROOT_PASSWORD:-local_dbms1_password}
+      MYSQL_REPLICATION_USER: ${MYSQL_REPLICATION_USER:-replicator}
+      MYSQL_REPLICATION_PASSWORD: ${MYSQL_REPLICATION_PASSWORD:-local_replication_password}
+    command: ["--server-id=11", "--log-bin=mysql-bin", "--relay-log=relay-bin", "--log-replica-updates=ON", "--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--read-only=ON", "--super-read-only=ON"]
+    ports:
+      - "${DBMS1_STANDBY_PORT:-3318}:3306"
+    volumes:
+      - dbms1_standby_data:/var/lib/mysql
+      - ./mysql/configure_replica.sh:/docker-entrypoint-initdb.d/20-configure-replica.sh:ro
+    depends_on:
+      dbms1:
+        condition: service_healthy
+
+  dbms2-standby:
+    image: mysql:8.4
+    profiles: [dbms-standby]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DBMS2_STANDBY_ROOT_PASSWORD:-local_dbms2_standby_password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-distributed_data_center}
+      MYSQL_SOURCE_HOST: dbms2
+      MYSQL_SOURCE_ROOT_PASSWORD: ${DBMS2_ROOT_PASSWORD:-local_dbms2_password}
+      MYSQL_REPLICATION_USER: ${MYSQL_REPLICATION_USER:-replicator}
+      MYSQL_REPLICATION_PASSWORD: ${MYSQL_REPLICATION_PASSWORD:-local_replication_password}
+    command: ["--server-id=12", "--log-bin=mysql-bin", "--relay-log=relay-bin", "--log-replica-updates=ON", "--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--read-only=ON", "--super-read-only=ON"]
+    ports:
+      - "${DBMS2_STANDBY_PORT:-3319}:3306"
+    volumes:
+      - dbms2_standby_data:/var/lib/mysql
+      - ./mysql/configure_replica.sh:/docker-entrypoint-initdb.d/20-configure-replica.sh:ro
+    depends_on:
+      dbms2:
+        condition: service_healthy
+
+  dbms3:
+    image: mysql:8.4
+    profiles: [dbms-expansion]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DBMS3_ROOT_PASSWORD:-local_dbms3_password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-distributed_data_center}
+    ports:
+      - "${DBMS3_PORT:-3309}:3306"
+    volumes:
+      - dbms3_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
 volumes:
   dbms1_data:
   dbms2_data:
@@ -151,3 +216,6 @@ volumes:
   datanode1_data:
   datanode2_data:
   datanode3_data:
+  dbms1_standby_data:
+  dbms2_standby_data:
+  dbms3_data:

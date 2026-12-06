@@ -1,0 +1,96 @@
+services:
+  dbms1:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DC2_DBMS1_ROOT_PASSWORD:-local_dc2_dbms1_password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-distributed_data_center}
+    ports:
+      - "${DC2_DBMS1_PORT:-3310}:3306"
+    volumes:
+      - dc2_dbms1_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  dbms2:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DC2_DBMS2_ROOT_PASSWORD:-local_dc2_dbms2_password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-distributed_data_center}
+    ports:
+      - "${DC2_DBMS2_PORT:-3311}:3306"
+    volumes:
+      - dc2_dbms2_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  namenode:
+    image: ghcr.io/apache/hadoop:3.4.3
+    hostname: namenode
+    environment:
+      HDFS_NAMENODE_USER: hadoop
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+    ports:
+      - "${DC2_HDFS_WEB_PORT:-19870}:9870"
+      - "${DC2_HDFS_RPC_PORT:-18020}:8020"
+    volumes:
+      - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - namenode_data:/tmp
+    command: ["bash", "-c", "if [ ! -f /tmp/hadoop/dfs/name/current/VERSION ]; then hdfs namenode -format -nonInteractive; fi; exec hdfs namenode"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/9870'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+  datanode1:
+    image: ghcr.io/apache/hadoop:3.4.3
+    hostname: datanode1
+    environment:
+      HDFS_DATANODE_USER: hadoop
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      HADOOP_OPTS: -Ddfs.datanode.hostname=datanode1
+    ports:
+      - "${DC2_HDFS_DATANODE1_PORT:-29864}:9864"
+    volumes:
+      - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - datanode1_data:/tmp
+    command: ["hdfs", "datanode"]
+    depends_on:
+      namenode:
+        condition: service_healthy
+
+  datanode2:
+    image: ghcr.io/apache/hadoop:3.4.3
+    hostname: datanode2
+    environment:
+      HDFS_DATANODE_USER: hadoop
+      HADOOP_CONF_DIR: /opt/hadoop/etc/hadoop
+      HADOOP_OPTS: -Ddfs.datanode.hostname=datanode2
+    ports:
+      - "${DC2_HDFS_DATANODE2_PORT:-29865}:9864"
+    volumes:
+      - ./hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ./hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+      - datanode2_data:/tmp
+    command: ["hdfs", "datanode"]
+    depends_on:
+      namenode:
+        condition: service_healthy
+
+volumes:
+  dc2_dbms1_data:
+  dc2_dbms2_data:
+  namenode_data:
+  datanode1_data:
+  datanode2_data:

@@ -47,7 +47,7 @@ def test_tokenSignatureTamperingIsRejected(monkeypatch):
 
 
 def test_authenticationAndAdminRoleDependencies():
-    request = Request({"type": "http", "headers": [], "method": "GET", "path": "/patients", "query_string": b"", "server": ("test", 80), "client": ("test", 1), "scheme": "http"})
+    request = Request({"type": "http", "headers": [], "method": "GET", "path": "/articles", "query_string": b"", "server": ("test", 80), "client": ("test", 1), "scheme": "http"})
     with pytest.raises(HTTPException) as missing:
         getCurrentUser(request, None)
     assert missing.value.status_code == 401

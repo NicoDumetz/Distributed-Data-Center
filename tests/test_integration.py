@@ -1,43 +1,21 @@
-# ===========================================================================
-#
-# ████████╗███████╗██╗███╗   ██╗ ██████╗ ██╗  ██╗██╗   ██╗ █████╗
-# ╚══██╔══╝██╔════╝██║████╗  ██║██╔════╝ ██║  ██║██║   ██║██╔══██╗
-#    ██║   ███████╗██║██╔██╗ ██║██║  ███╗███████║██║   ██║███████║
-#    ██║   ╚════██║██║██║╚██╗██║██║   ██║██╔══██║██║   ██║██╔══██║
-#    ██║   ███████║██║██║ ╚████║╚██████╔╝██║  ██║╚██████╔╝██║  ██║
-#    ╚═╝   ╚══════╝╚═╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝
-#
-# File        : test_integration.py
-# Project     : Distributed-Data-Center
-# Author      : Nicolas Dumetz
-#
-# Created     : Sunday December 06 2026
-#
-# ===========================================================================
-
-import hashlib
-import io
 import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 import time
 import uuid
-import zipfile
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import pytest
-from pydicom import dcmread
-from pydicom.dataset import FileDataset, FileMetaDataset
-from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
 from sqlalchemy import select
-
-from backend.db.connection import openGlobalSession, openPatientSession
-from backend.db.models import AuditLog, Instance
-from backend.db.repositories.instances import updateStorageState
+from backend.db.connection import openSession
+from backend.db.course_models import Article, Read, User
+from backend.db.sharding import DatabaseFragment, articleFragments, readFragment, selectUserFragment
 from backend.schemas.users import UserCreate
 from backend.services.users import createUser
+from backend.services.bulk_loader import loadGeneratedDataset
 from backend.storage import storage
 
 pytestmark = pytest.mark.integration
@@ -45,8 +23,7 @@ pytestmark = pytest.mark.integration
 
 class ApiResponse:
     def __init__(self, status_code: int, content: bytes) -> None:
-        self.status_code = status_code
-        self.content = content
+        self.status_code, self.content = status_code, content
 
     def json(self):
         return json.loads(self.content) if self.content else None
@@ -54,8 +31,7 @@ class ApiResponse:
 
 class ApiClient:
     def __init__(self, base_url: str) -> None:
-        self.base_url = base_url
-        self.headers = {}
+        self.base_url, self.headers = base_url, {}
 
     def request(self, method: str, path: str, json_body=None, files=None):
         headers = dict(self.headers)
@@ -71,7 +47,7 @@ class ApiClient:
             body = None
         request = Request(f"{self.base_url}{path}", data=body, headers=headers, method=method)
         try:
-            with urlopen(request, timeout=20) as response:
+            with urlopen(request, timeout=120) as response:
                 return ApiResponse(response.status, response.read())
         except HTTPError as error:
             return ApiResponse(error.code, error.read())
@@ -85,36 +61,14 @@ class ApiClient:
     def put(self, path: str, json=None):
         return self.request("PUT", path, json)
 
-    def delete(self, path: str):
-        return self.request("DELETE", path)
-
-
-def makeDicom(patient_code: str, sop_uid: str | None = None, study_uid: str | None = None, series_uid: str | None = None) -> tuple[bytes, str]:
-    sop_uid, study_uid, series_uid = sop_uid or generate_uid(), study_uid or generate_uid(), series_uid or generate_uid()
-    meta = FileMetaDataset()
-    meta.MediaStorageSOPClassUID = SecondaryCaptureImageStorage
-    meta.MediaStorageSOPInstanceUID = sop_uid
-    meta.TransferSyntaxUID = ExplicitVRLittleEndian
-    stream = io.BytesIO()
-    dataset = FileDataset(stream, {}, file_meta=meta, preamble=b"\0" * 128)
-    dataset.PatientID = patient_code
-    dataset.PatientName = "SYNTHETIC^PATIENT"
-    dataset.IssuerOfPatientID = "TEST-HOSPITAL"
-    dataset.StudyInstanceUID = study_uid
-    dataset.SeriesInstanceUID = series_uid
-    dataset.SOPInstanceUID = sop_uid
-    dataset.SOPClassUID = SecondaryCaptureImageStorage
-    dataset.Modality = "OT"
-    dataset.save_as(stream, enforce_file_format=True)
-    return stream.getvalue(), sop_uid
-
 
 @pytest.fixture(scope="module")
 def client():
     if os.getenv("RUN_INTEGRATION_TESTS") != "1":
-        pytest.skip("Set RUN_INTEGRATION_TESTS=1 after starting MySQL, HDFS and applying migrations")
+        pytest.skip("Set RUN_INTEGRATION_TESTS=1 after starting both MySQL/HDFS centers and applying migrations")
     suffix = uuid.uuid4().hex[:8]
-    createUser(UserCreate(username=f"ci-admin-{suffix}", password="Synthetic-CI-password-42", role="ADMIN"))
+    username = f"ci-admin-{suffix}"
+    createUser(UserCreate(username=username, password="Synthetic-CI-password-42", role="ADMIN"))
     port = 8765
     server = subprocess.Popen([sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(port)])
     test_client = ApiClient(f"http://127.0.0.1:{port}")
@@ -127,7 +81,7 @@ def client():
                 time.sleep(1)
         else:
             pytest.fail("FastAPI server did not become ready")
-        login = test_client.post("/auth/login", json={"username": f"ci-admin-{suffix}", "password": "Synthetic-CI-password-42"})
+        login = test_client.post("/auth/login", json={"username": username, "password": "Synthetic-CI-password-42"})
         assert login.status_code == 200
         test_client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
         yield test_client
@@ -136,171 +90,148 @@ def client():
         server.wait(timeout=10)
 
 
-def test_catalogCrudAndRolePermissions(client):
-    patient_code = f"synthetic-{uuid.uuid4().hex[:10]}"
-    patient = client.post("/patients", json={"patient_code": patient_code, "issuer_of_patient_id": "TEST-HOSPITAL"})
-    assert patient.status_code == 201
-    assert "id" not in patient.json()
-    assert client.get(f"/patients/TEST-HOSPITAL/{patient_code}").status_code == 200
-    assert client.post("/patients", json={"patient_code": patient_code, "issuer_of_patient_id": "TEST-HOSPITAL"}).status_code == 409
-    missing = client.get("/patients/TEST-HOSPITAL/missing-synthetic")
-    assert missing.status_code == 404
-    assert client.put(f"/patients/TEST-HOSPITAL/{patient_code}", json={"sex": "O"}).status_code == 200
-    study_uid = generate_uid()
-    study = client.post("/studies", json={"study_instance_uid": study_uid, "issuer_of_patient_id": "TEST-HOSPITAL", "patient_code": patient_code})
-    assert study.status_code == 201
-    assert client.get(f"/studies/{study_uid}").status_code == 200
-    assert client.delete(f"/studies/{study_uid}").status_code == 204
-    assert client.delete(f"/patients/TEST-HOSPITAL/{patient_code}").status_code == 204
+def test_fragmentRulesAndCourseCrud(client):
+    suffix = uuid.uuid4().hex[:10]
+    users = [
+        {"uid": f"beijing-{suffix}", "name": "Synthetic Beijing", "region": "Beijing", "preferTags": "science", "obtainedCredits": 5},
+        {"uid": f"hongkong-{suffix}", "name": "Synthetic HongKong", "region": "HongKong", "preferTags": "technology", "obtainedCredits": 8},
+    ]
+    created = [client.post("/catalog/users", json=item) for item in users]
+    assert [item.status_code for item in created] == [201, 201]
+    assert selectUserFragment("Beijing") is DatabaseFragment.DBMS1
+    assert selectUserFragment("HongKong") is DatabaseFragment.DBMS2
+    assert readFragment("HongKong") is DatabaseFragment.DBMS2
+    assert client.get(f"/catalog/users/{users[0]['uid']}").status_code == 200
+    duplicate = {**users[0], "region": "HongKong"}
+    assert client.post("/catalog/users", json=duplicate).status_code == 409
+    updated = {**users[0], "name": "Synthetic Beijing Updated"}
+    assert client.put(f"/catalog/users/{users[0]['uid']}", json=updated).status_code == 200
+    assert articleFragments("science") == (DatabaseFragment.DBMS1, DatabaseFragment.DBMS2)
+    assert articleFragments("technology") == (DatabaseFragment.DBMS2,)
 
-    radiologist_name = f"ci-reader-{uuid.uuid4().hex[:8]}"
-    createUser(UserCreate(username=radiologist_name, password="Synthetic-CI-password-42", role="RADIOLOGIST"))
-    token = client.post("/auth/login", json={"username": radiologist_name, "password": "Synthetic-CI-password-42"}).json()["access_token"]
-    reader = ApiClient("http://127.0.0.1:8765")
-    reader.headers["Authorization"] = f"Bearer {token}"
-    assert reader.delete("/patients/TEST-HOSPITAL/missing-synthetic").status_code == 403
-    assert reader.get("/admin/cluster/datanodes").status_code == 403
-    assert reader.post("/admin/cluster/datanodes").status_code == 403
+    science = {"aid": f"science-{suffix}", "title": "Synthetic science", "category": "science", "abstract": "synthetic", "articleTags": "demo", "authors": "synthetic", "language": "en", "text": None, "image": [], "video": None}
+    technology = {"aid": f"technology-{suffix}", "title": "Synthetic technology", "category": "technology", "language": "en"}
+    assert client.post("/articles", json=science).status_code == 201
+    assert client.post("/articles", json=technology).status_code == 201
+    with openSession(DatabaseFragment.DBMS1) as first, openSession(DatabaseFragment.DBMS2) as second:
+        assert first.scalar(select(Article).where(Article.aid == science["aid"])) is not None
+        assert second.scalar(select(Article).where(Article.aid == science["aid"])) is not None
+        assert first.scalar(select(Article).where(Article.aid == technology["aid"])) is None
+        assert second.scalar(select(Article).where(Article.aid == technology["aid"])) is not None
+    assert client.get("/articles?category=science&limit=100").json()["total"] >= 1
+
+    read_beijing = {"uid": users[0]["uid"], "aid": science["aid"], "readTimeLength": 45, "aggreeOrNot": True, "commentOrNot": True, "commentDetail": "synthetic", "shareOrNot": False}
+    read_hongkong = {"uid": users[1]["uid"], "aid": technology["aid"], "readTimeLength": 30, "aggreeOrNot": False, "commentOrNot": False, "commentDetail": None, "shareOrNot": True}
+    assert client.post("/reads", json=read_beijing).status_code == 201
+    hk_read = client.post("/reads", json=read_hongkong)
+    assert hk_read.status_code == 201
+    joined = client.get(f"/catalog/users/{users[1]['uid']}/reads")
+    assert joined.status_code == 200
+    assert joined.json()["items"][0]["article_title"] == technology["title"]
+    assert client.get(f"/reads?uid={users[1]['uid']}").json()["total"] == 1
+    read_id = hk_read.json()["id"]
+    update_read = {**read_hongkong, "shareOrNot": False}
+    assert client.put(f"/catalog/users/{users[1]['uid']}/reads/{read_id}", json=update_read).status_code == 200
+
+    rebuilt = client.post("/admin/derived/be-read/rebuild")
+    assert rebuilt.status_code == 200
+    aggregate = client.get(f"/be-read?aid={science['aid']}")
+    assert aggregate.status_code == 200
+    assert aggregate.json()["items"][0]["readNum"] == 1
+    ranks = client.post("/admin/derived/popular-rank/rebuild")
+    assert ranks.status_code == 200
+    ranking = client.get("/popular-rank/daily")
+    assert ranking.status_code == 200
+    assert science["aid"] in ranking.json()["rank"]["articleAidList"]
+    assert any(item["aid"] == science["aid"] for item in ranking.json()["articles"])
 
 
-def test_failedLoginIsAuditedWithoutCredentials(client):
-    response = client.post("/auth/login", json={"username": "no-such-synthetic-user", "password": "Synthetic-CI-password-42"})
-    assert response.status_code == 401
-    with openGlobalSession() as session:
-        entry = session.scalar(select(AuditLog).where(AuditLog.action == "auth.login").order_by(AuditLog.id.desc()).limit(1))
-    assert entry is not None
-    assert entry.result == "FAILURE"
-    assert entry.details["status_code"] == 401
-    assert "password" not in entry.details and "token" not in entry.details
-
-
-def test_dicomHdfsRoundtripHashAndDedup(client):
-    patient_code = f"synthetic-{uuid.uuid4().hex[:10]}"
-    payload, sop_uid = makeDicom(patient_code)
-    dicom = dcmread(io.BytesIO(payload), stop_before_pixels=True)
-    first = client.post("/instances", files={"file": ("synthetic.dcm", payload, "application/dicom")})
-    assert first.status_code == 201
-    data = first.json()["instance"]
-    assert data["sha256"] == hashlib.sha256(payload).hexdigest()
-    downloaded = client.get(f"/instances/{sop_uid}/file")
+def testHdfsContentAndDatabaseMonitoring(client):
+    suffix, aid = uuid.uuid4().hex[:8], f"content-{uuid.uuid4().hex[:8]}"
+    article = {"aid": aid, "title": "Synthetic content", "category": "science", "language": "en"}
+    assert client.post("/articles", json=article).status_code == 201
+    payload = b"synthetic generated article text"
+    stored = client.post(f"/articles/{aid}/contents/text", files={"file": (f"text-{suffix}.txt", payload, "text/plain")})
+    assert stored.status_code == 200
+    assert stored.json()["state"] == "STORED"
+    detail = client.get(f"/articles/{aid}")
+    assert detail.json()["text"] == f"text-{suffix}.txt"
+    downloaded = client.get(f"/articles/{aid}/contents/text-{suffix}.txt")
     assert downloaded.status_code == 200
     assert downloaded.content == payload
-    duplicate = client.post("/instances", files={"file": ("synthetic.dcm", payload, "application/dicom")})
-    assert duplicate.status_code == 200
-    assert duplicate.json()["already_existed"] is True
-    other, _ = makeDicom(f"synthetic-{uuid.uuid4().hex[:10]}", sop_uid)
-    conflict = client.post("/instances", files={"file": ("synthetic.dcm", other, "application/dicom")})
-    assert conflict.status_code == 409
-    assert client.delete(f"/instances/{sop_uid}").status_code == 204
-    assert client.delete(f"/series/{dicom.SeriesInstanceUID}").status_code == 204
-    assert client.delete(f"/studies/{dicom.StudyInstanceUID}").status_code == 204
-    assert client.delete(f"/patients/TEST-HOSPITAL/{patient_code}").status_code == 204
+    nested = b"synthetic nested image"
+    with openSession(DatabaseFragment.DBMS1) as session:
+        stored_article = session.scalar(select(Article).where(Article.aid == aid))
+        if stored_article:
+            stored_article.image = ["images/nested-image.jpg"]
+            session.commit()
+    storage.mkdirs(f"/articles/article{aid}/images")
+    storage.put(f"/articles/article{aid}/images/nested-image.jpg", nested)
+    nested_download = client.get(f"/articles/{aid}/contents/images/nested-image.jpg")
+    assert nested_download.status_code == 200
+    assert nested_download.content == nested
+    monitoring = client.get("/admin/monitoring/databases")
+    assert monitoring.status_code == 200
+    assert monitoring.json()["science_article_replica"]["consistent"] is True
+    assert all(item["status"] == "ok" for item in monitoring.json()["dbms"])
 
 
-def test_groupedStudyImportRetryAndAudit(client):
-    patient_code, study_uid = f"synthetic-zip-{uuid.uuid4().hex[:8]}", generate_uid()
-    series_a, series_b = generate_uid(), generate_uid()
-    first, first_uid = makeDicom(patient_code, study_uid=study_uid, series_uid=series_a)
-    second, second_uid = makeDicom(patient_code, study_uid=study_uid, series_uid=series_b)
-    archive_bytes = io.BytesIO()
-    with zipfile.ZipFile(archive_bytes, "w") as archive:
-        archive.writestr("series-a/one.dcm", first)
-        archive.writestr("series-b/two.dcm", second)
-        archive.writestr("__MACOSX/.DS_Store", b"ignored")
-    uploaded = ("study.zip", archive_bytes.getvalue(), "application/zip")
-    result = client.post("/studies/import", files={"file": uploaded})
-    assert result.status_code == 200
-    assert result.json()["imported_count"] == 2
-    assert result.json()["series_count"] == 2
-    assert {entry["sop_instance_uid"] for entry in result.json()["instances"]} == {first_uid, second_uid}
-    duplicate = client.post("/studies/import", files={"file": uploaded})
-    assert duplicate.status_code == 200 and duplicate.json()["duplicate_count"] == 2
-    changed = dcmread(io.BytesIO(first))
-    changed.PatientName = "SYNTHETIC^CHANGED"
-    changed_stream = io.BytesIO()
-    changed.save_as(changed_stream, enforce_file_format=True)
-    conflict_archive = io.BytesIO()
-    with zipfile.ZipFile(conflict_archive, "w") as archive:
-        archive.writestr("changed.dcm", changed_stream.getvalue())
-        archive.writestr("same.dcm", second)
-    conflict = client.post("/studies/import", files={"file": ("conflict.zip", conflict_archive.getvalue(), "application/zip")})
-    assert conflict.status_code == 409
-    assert conflict.json()["result"]["failed_count"] == 1
-    assert conflict.json()["result"]["duplicate_count"] == 1
-    with openPatientSession("TEST-HOSPITAL", patient_code) as session, session.begin():
-        row = session.get(Instance, first_uid)
-        updateStorageState(session, row, "FAILED")
-    retry = client.post(f"/instances/{first_uid}/retry", files={"file": ("retry.dcm", first, "application/dicom")})
-    assert retry.status_code == 200 and retry.json()["storage_state"] == "STORED"
-    with openGlobalSession() as session:
-        audit = session.scalar(select(AuditLog).where(AuditLog.action == "study.import").order_by(AuditLog.id.desc()).limit(1))
-    assert audit is not None and audit.details["imported_count"] == 0 and audit.details["duplicate_count"] == 1 and audit.details["failed_count"] == 1
-    for sop_uid in (first_uid, second_uid):
-        assert client.delete(f"/instances/{sop_uid}").status_code == 204
-    for series_uid in (series_a, series_b):
-        assert client.delete(f"/series/{series_uid}").status_code == 204
-    assert client.delete(f"/studies/{study_uid}").status_code == 204
-    assert client.delete(f"/patients/TEST-HOSPITAL/{patient_code}").status_code == 204
+def testCourseGeneratorSqlLoadIsStreamingAndIdempotent(client, tmp_path: Path):
+    dataset = tmp_path / "generator"
+    article_dir = dataset / "articles" / "article1"
+    article_dir.mkdir(parents=True)
+    (article_dir / "text_a1.txt").write_text("synthetic generated article text", encoding="utf-8")
+    (article_dir / "image_a1_0.jpg").write_bytes(b"synthetic image")
+    user_uid = "bulk-course-user"
+    generated = {
+        "user.sql": ("user", [('1506328859000', 'u1', user_uid, "Synthetic user", "female", "demo@example.test", "123", "dept1", "grade1", "en", "Beijing", "role1", "tags1", "10")]),
+        "article.sql": ("article", [('1506000000000', 'a1', '1', "Synthetic article", "science", "synthetic abstract", "tags1", "author1", "en", "text_a1.txt", "image_a1_0.jpg,", "")]),
+        "user_read.sql": ("user_read", [('1506332297000', 'r1', user_uid, '1', '40', '1', '1', '0', "comment with, comma")]),
+    }
+    for filename, (table, rows) in generated.items():
+        lines = [f"DROP TABLE IF EXISTS `{table}`;", f"INSERT INTO `{table}` VALUES"]
+        lines.extend("  (" + ", ".join(json.dumps(value) for value in row) + ")" + (";" if index == len(rows) - 1 else ",") for index, row in enumerate(rows))
+        lines.append("UNLOCK TABLES;")
+        (dataset / filename).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    first = loadGeneratedDataset(dataset, batch_size=1)
+    second = loadGeneratedDataset(dataset, batch_size=1)
+    assert first["errors"] == second["errors"] == []
+    assert first["rows_read"] == second["rows_read"] == {"users": 1, "articles": 1, "reads": 1}
+    assert first["rows_written"] == {"users": 1, "articles": 1, "reads": 1}
+    assert second["rows_written"] == {}
+    assert first["rows_skipped"] == 0 and second["rows_skipped"] == 3
+    assert first["replicated_rows"] == second["replicated_rows"] == 1
+    assert first["files_uploaded"] == 2 and second["files_uploaded"] == 0
+    assert second["files_skipped"] == 2
+    assert storage.read("/articles/article1/text_a1.txt") == b"synthetic generated article text"
+    with openSession(DatabaseFragment.DBMS1) as session:
+        assert session.scalar(select(User).where(User.uid == user_uid)) is not None
+        assert session.scalar(select(Read).where(Read.uid == user_uid)) is not None
 
 
-def testAdminDataNodeViewAndExplicitOrphanCleanup(client):
-    nodes = client.get("/admin/cluster/datanodes")
-    assert nodes.status_code == 200 and len(nodes.json()["nodes"]) >= 2
-    refreshed = client.post("/admin/cluster/datanodes/refresh")
-    assert refreshed.status_code == 200
-    orphan = f"/pacs/reconcile-test-{uuid.uuid4().hex}.tmp"
-    storage.put(orphan, b"synthetic orphan")
-    report = client.post("/admin/storage/reconcile", json={})
-    assert report.status_code == 200 and report.json()["dry_run"] is True
-    assert any(item["issue"] == "orphan_file" for item in report.json()["issues"])
-    assert storage.exists(orphan)
-    storage.delete(orphan)
-    with openGlobalSession() as session:
-        audit = session.scalar(select(AuditLog).where(AuditLog.action == "storage.reconcile").order_by(AuditLog.id.desc()).limit(1))
-    assert audit is not None and audit.details["dry_run"] is True
+def testStandbyExpansionRetirementAndInterDcMigration(client):
+    standby = client.get("/admin/monitoring/databases/standby")
+    assert standby.status_code == 200
+    assert all(item["status"] == "configured" and item["io_running"] == "Yes" and item["sql_running"] == "Yes" for item in standby.json())
+    expanded = client.post("/admin/monitoring/databases/expand")
+    assert expanded.status_code == 200
+    assert expanded.json()["role"] == "SCIENCE_REPLICA"
+    preview = client.post("/admin/monitoring/databases/DBMS3/retire", json={"dry_run": True})
+    assert preview.status_code == 200
+    assert preview.json()["safe_to_retire"] is True
+    assert preview.json()["server_or_volume_deleted"] is False
+    rejected = client.post("/admin/monitoring/databases/DBMS1/retire", json={"dry_run": False})
+    assert rejected.status_code == 422
 
-
-def testAdminCanAddDecommissionAndRecommissionDataNode(client):
-    overview = client.get("/admin/cluster/overview")
-    assert overview.status_code == 200
-    assert {"backend", "namenode", "dbms1", "dbms2"}.issubset({item["service_id"] for item in overview.json()["services"]})
-
-    def waitForOperation(operation_id: str):
-        for _ in range(150):
-            response = client.get(f"/admin/cluster/operations/{operation_id}")
-            assert response.status_code == 200
-            operation = response.json()
-            if operation["status"] in {"completed", "refused", "failed"}:
-                return operation
-            time.sleep(2)
-        pytest.fail("DataNode operation did not finish before the integration timeout")
-
-    initial_nodes = client.get("/admin/cluster/datanodes").json()["nodes"]
-    candidate = next((item for item in initial_nodes if item["name"].split(":", 1)[0] not in {"datanode1", "datanode2"} and (item["available"] or item["state"] == "Decommissioned")), None)
-    if candidate is None:
-        added = client.post("/admin/cluster/datanodes")
-        assert added.status_code == 202, added.json()
-        node_id = added.json()["node_id"]
-        assert waitForOperation(added.json()["operation_id"])["status"] == "completed"
-    else:
-        node_id = candidate["name"].split(":", 1)[0]
-        if candidate["state"] == "Decommissioned":
-            recovered = client.post(f"/admin/cluster/datanodes/{node_id}/recommission")
-            assert recovered.status_code == 202
-            assert waitForOperation(recovered.json()["operation_id"])["status"] == "completed"
-
-    decommissioned = client.post(f"/admin/cluster/datanodes/{node_id}/decommission")
-    assert decommissioned.status_code == 202
-    decommission_result = waitForOperation(decommissioned.json()["operation_id"])
-    assert decommission_result["status"] == "completed", decommission_result
-
-    recommissioned = client.post(f"/admin/cluster/datanodes/{node_id}/recommission")
-    assert recommissioned.status_code == 202
-    assert waitForOperation(recommissioned.json()["operation_id"])["status"] == "completed"
-    nodes = client.get("/admin/cluster/datanodes")
-    assert nodes.status_code == 200
-    node = next(item for item in nodes.json()["nodes"] if item["name"].startswith(node_id + ":"))
-    assert node["available"] is True and node["state"] == "In Service"
-    with openGlobalSession() as session:
-        actions = {row.action for row in session.scalars(select(AuditLog).where(AuditLog.action.in_(["cluster.datanode.add", "cluster.datanode.decommission", "cluster.datanode.recommission"]))).all()}
-    assert {"cluster.datanode.add", "cluster.datanode.decommission", "cluster.datanode.recommission"}.issubset(actions)
+    started = client.post("/admin/migrations/interdc")
+    assert started.status_code == 202
+    operation_id = started.json()["operation_id"]
+    for _ in range(120):
+        state = client.get(f"/admin/migrations/interdc/{operation_id}")
+        assert state.status_code == 200
+        if state.json()["status"] in {"completed", "failed"}:
+            break
+        time.sleep(1)
+    assert state.json()["status"] == "completed", state.json()
+    assert state.json()["source_preserved"] is True
+    assert state.json()["routing_switched"] is False

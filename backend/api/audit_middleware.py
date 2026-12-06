@@ -31,12 +31,18 @@ def hashAuditTarget(value: str) -> str:
 
 
 def auditOperation(method: str, route: str) -> tuple[str, str] | None:
-    if route == "/studies/import" and method == "POST":
-        return "study.import", "study"
-    if route == "/instances/{sop_instance_uid}/retry" and method == "POST":
-        return "instance.retry", "instance"
-    if route == "/admin/storage/reconcile" and method == "POST":
-        return "storage.reconcile", "hdfs_storage"
+    if route.startswith("/admin/databases/"):
+        if route.endswith("/standby/promote") and method == "POST":
+            return "dbms.standby.promote", "dbms"
+        return ("dbms.expand" if route.endswith("/expand") else "dbms.retire", "dbms") if method == "POST" else None
+    if route.startswith("/admin/migrations/interdc") and method == "POST":
+        return "dc.migration", "data_center"
+    if route == "/admin/derived/popular-rank/rebuild" or route == "/admin/derived/be-read/rebuild":
+        return "derived.rebuild", "derived_data"
+    if route.startswith("/admin/derived/") and method == "POST":
+        return "derived.rebuild", "derived_data"
+    if route.startswith("/articles/") and "/contents/" in route:
+        return ("article.content.upload" if method == "POST" else "article.content.download", "article")
     if route == "/admin/cluster/datanodes/refresh" and method == "POST":
         return "cluster.datanodes.refresh", "hdfs_cluster"
     if route == "/admin/cluster/datanodes" and method == "POST":
@@ -47,20 +53,18 @@ def auditOperation(method: str, route: str) -> tuple[str, str] | None:
         return "cluster.datanode.recommission", "hdfs_cluster"
     if route == "/auth/login" and method == "POST":
         return "auth.login", "user"
-    if route == "/instances/{sop_instance_uid}/file" and method == "GET":
-        return "instance.download", "instance"
     resource = route.strip("/").split("/", 1)[0]
-    if resource not in {"patients", "studies", "series", "instances", "users"}:
+    if resource not in {"catalog", "articles", "reads", "be-read", "popular-rank", "accounts"}:
         return None
     if method == "POST":
-        action = "import" if resource == "instances" else "create"
+        action = "create"
     elif method == "PUT":
         action = "update"
     elif method == "DELETE":
         action = "delete"
     else:
         return None
-    singular = {"patients": "patient", "studies": "study", "series": "series", "instances": "instance", "users": "user"}[resource]
+    singular = {"catalog": "course_user", "articles": "article", "reads": "read", "be-read": "be_read", "popular-rank": "popular_rank", "accounts": "account"}[resource]
     return f"{singular}.{action}", singular
 
 
@@ -99,7 +103,7 @@ async def writeAuditEvent(request: Request, operation: tuple[str, str], route: s
     }
     if status_code >= 400:
         details["error_type"] = f"http_{status_code}"
-    details.update({key: value for key, value in getattr(request.state, "audit_details", {}).items() if key in {"series_count", "instance_count", "imported_count", "duplicate_count", "failed_count", "dry_run", "delete_count", "result", "issue_count", "operation", "node_id"}})
+    details.update({key: value for key, value in getattr(request.state, "audit_details", {}).items() if key in {"dry_run", "result", "operation", "node_id", "article_count", "read_count", "copies_created"}})
     try:
         await run_in_threadpool(recordAudit, getattr(request.state, "user_id", None) or getattr(request.state, "audit_user_id", None), action, target_type, target_id, "SUCCESS" if status_code < 400 else "FAILURE", details)
     except Exception:

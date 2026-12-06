@@ -17,7 +17,6 @@
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
-
 from backend.storage import storage
 from backend.services.health import getReadiness
 

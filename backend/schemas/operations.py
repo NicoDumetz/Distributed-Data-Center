@@ -22,44 +22,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
-class ArchiveInstanceResult(BaseModel):
-    sop_instance_uid: str
-    result: str = Field(description="imported, duplicate_ignored, or failed")
-    reason: str | None = None
+class DbmsRetireRequest(BaseModel):
+    dry_run: bool = Field(default=True, description="Keep true to inspect safety. Set false only after reviewing the simulation.")
 
 
-class StudyArchiveImportResponse(BaseModel):
-    study_instance_uid: str
-    series_count: int
-    imported_count: int
-    duplicate_count: int
-    failed_count: int
-    instances: list[ArchiveInstanceResult]
-
-
-class RetryInstanceResponse(BaseModel):
-    sop_instance_uid: str
-    result: str
-    storage_state: str
-
-
-class ReconcileRequest(BaseModel):
-    dry_run: bool = True
-    delete_orphan_ids: list[str] = Field(default_factory=list, max_length=1000, description="Opaque orphan IDs copied from a dry-run report; only these files can be deleted")
-
-
-class ReconcileIssue(BaseModel):
-    sop_instance_uid: str | None = None
-    object_id: str | None = None
-    issue: str
-    action: str
-
-
-class ReconcileResponse(BaseModel):
-    dry_run: bool
-    checked_at: datetime
-    issue_count: int
-    issues: list[ReconcileIssue]
+class StandbyPromoteRequest(BaseModel):
+    confirm: bool = Field(default=False, description="Must be true to permit a controlled primary fence and standby promotion.")
 
 
 class DataNodeInfo(BaseModel):

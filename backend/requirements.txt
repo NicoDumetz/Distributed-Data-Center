@@ -4,5 +4,4 @@ PyMySQL
 SQLAlchemy
 python-dotenv
 uvicorn[standard]
-pydicom
 python-multipart
