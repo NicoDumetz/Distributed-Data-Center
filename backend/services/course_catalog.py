@@ -344,7 +344,10 @@ def topPopularAids(scores: dict[str, int]) -> list[str]:
     return [aid for aid, _ in sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:5]]
 
 
-def beReadTotals(fragment_counts: dict[tuple[str, DatabaseFragment], int]) -> tuple[int, int]:
-    physical = sum(fragment_counts.values())
-    logical = sum(fragment_counts.get((category, fragments[0]), 0) for category, fragments in (("science", articleFragments("science")), ("technology", articleFragments("technology"))))
-    return logical, physical
+def beReadTotals(fragment_aids: dict[tuple[str, DatabaseFragment], set[str]]) -> tuple[int, int]:
+    logical_aids: set[str] = set()
+    physical = 0
+    for aids in fragment_aids.values():
+        logical_aids.update(aids)
+        physical += len(aids)
+    return len(logical_aids), physical

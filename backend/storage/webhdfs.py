@@ -29,6 +29,11 @@ class HdfsFileNotFound(Exception):
     pass
 
 
+class WebHdfsRedirect(Exception):
+    def __init__(self, location: str) -> None:
+        self.location = location
+
+
 class NoRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         return None
@@ -219,7 +224,15 @@ class WebHdfsStorage:
         return int(payload["FileStatus"]["length"])
 
     def fileChecksum(self, path: str) -> dict[str, str]:
-        payload = json.loads(self._request("GET", path, {"op": "GETFILECHECKSUM"}))["FileChecksum"]
+        try:
+            response = self._request("GET", path, {"op": "GETFILECHECKSUM"})
+        except WebHdfsRedirect as redirect:
+            target = self._localDataNodeUrl(self._validatedDataNodeRedirect(redirect.location))
+            try:
+                response = self._send("GET", target)
+            except WebHdfsRedirect as error:
+                raise ServiceUnavailable("DataNode returned an unexpected WebHDFS redirect") from error
+        payload = json.loads(response)["FileChecksum"]
         algorithm, checksum = payload.get("algorithm"), payload.get("bytes")
         if not isinstance(algorithm, str) or not isinstance(checksum, str):
             raise ServiceUnavailable("NameNode omitted the HDFS file checksum metadata")
@@ -241,15 +254,27 @@ class WebHdfsStorage:
     def _redirect(self, method: str, url: str) -> str:
         try:
             self.opener.open(Request(url, method=method), timeout=self.timeout)
+        except WebHdfsRedirect as redirect:
+            return self._validatedDataNodeRedirect(redirect.location)
         except HTTPError as error:
             if error.code == 404:
                 raise HdfsFileNotFound("HDFS file does not exist") from error
             if error.code in (307, 308) and error.headers.get("Location"):
-                return error.headers["Location"]
+                return self._validatedDataNodeRedirect(error.headers["Location"])
             raise ServiceUnavailable(f"WebHDFS returned HTTP {error.code}") from error
         except (OSError, URLError, ValueError) as error:
             raise ServiceUnavailable("WebHDFS is unavailable") from error
         raise ServiceUnavailable("WebHDFS did not return a DataNode redirect")
+
+    def _validatedDataNodeRedirect(self, url: str) -> str:
+        try:
+            parts = urlsplit(url)
+            valid = parts.scheme == "http" and parts.hostname in self.data_nodes and parts.port == 9864 and not parts.username and not parts.password and not parts.fragment and parts.path.startswith("/webhdfs/v1/")
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ServiceUnavailable("NameNode returned a redirect to an unexpected DataNode")
+        return url
 
     def _send(self, method: str, url: str, body: bytes | None = None) -> bytes:
         try:
@@ -259,6 +284,8 @@ class WebHdfsStorage:
         except HTTPError as error:
             if error.code == 404:
                 raise HdfsFileNotFound("HDFS file does not exist") from error
+            if error.code in (307, 308) and error.headers.get("Location"):
+                raise WebHdfsRedirect(error.headers["Location"]) from error
             raise ServiceUnavailable(f"WebHDFS returned HTTP {error.code}") from error
         except (OSError, URLError, ValueError) as error:
             raise ServiceUnavailable("WebHDFS is unavailable") from error

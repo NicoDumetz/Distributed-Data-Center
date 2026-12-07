@@ -16,10 +16,12 @@
 # ===========================================================================
 
 from dataclasses import replace
+from io import BytesIO
+from urllib.error import HTTPError
 import pytest
 from backend.core.config import loadSettings
 from backend.core.errors import ServiceUnavailable
-from backend.storage.webhdfs import WebHdfsStorage
+from backend.storage.webhdfs import WebHdfsRedirect, WebHdfsStorage
 
 
 def testDataNodeRedirectUsesHostOrComposeAddressAndIPv4Localhost():
@@ -45,3 +47,43 @@ def testSafeModeWaitExitsAndTimesOut(monkeypatch):
     monkeypatch.setattr(storage, "isSafeMode", lambda: (_ for _ in ()).throw(ServiceUnavailable("NameNode unavailable")))
     with pytest.raises(ServiceUnavailable, match="Could not determine"):
         storage.waitForSafeModeExit(timeout_seconds=0)
+
+
+def testFileChecksumFollowsOnlyValidatedNameNodeRedirect():
+    settings = replace(loadSettings(), hdfs_client_mode="host", hdfs_datanode1_host="127.0.0.1", hdfs_datanode1_port=19864)
+    storage = WebHdfsStorage(settings)
+    requested_urls = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            requested_urls.append(request.full_url)
+            if len(requested_urls) == 1:
+                raise HTTPError(request.full_url, 307, "Temporary Redirect", {"Location": "http://datanode1:9864/webhdfs/v1/pacs/test.dcm?op=GETFILECHECKSUM"}, None)
+            return BytesIO(b'{"FileChecksum":{"algorithm":"MD5-of-1MD5-of-512CRC32C","bytes":"abc="}}')
+
+    storage.opener = FakeOpener()
+    assert storage.fileChecksum("/pacs/test.dcm") == {"algorithm": "MD5-of-1MD5-of-512CRC32C", "bytes": "abc="}
+    assert len(requested_urls) == 2
+    assert "127.0.0.1:19864/webhdfs/v1/pacs/test.dcm" in requested_urls[1]
+
+
+def testFileChecksumRejectsUnexpectedRedirectHostBeforeContact(monkeypatch):
+    settings = replace(loadSettings(), hdfs_client_mode="host", hdfs_datanode1_host="127.0.0.1", hdfs_datanode1_port=19864)
+    storage = WebHdfsStorage(settings)
+    monkeypatch.setattr(storage, "_request", lambda *_args: (_ for _ in ()).throw(WebHdfsRedirect("http://attacker.invalid:9864/webhdfs/v1/pacs/test.dcm")))
+    contacted = []
+    monkeypatch.setattr(storage, "_send", lambda *args: contacted.append(args))
+    with pytest.raises(ServiceUnavailable, match="unexpected DataNode"):
+        storage.fileChecksum("/pacs/test.dcm")
+    assert contacted == []
+
+
+@pytest.mark.integration
+def testFileChecksumAgainstLocalHdfsWhenEnabled():
+    import os
+
+    path = os.getenv("HDFS_CHECKSUM_TEST_PATH")
+    if not path:
+        pytest.skip("Set HDFS_CHECKSUM_TEST_PATH to an existing small HDFS fixture")
+    storage = WebHdfsStorage()
+    assert storage.fileChecksum(path)["algorithm"].startswith("MD5-of-")

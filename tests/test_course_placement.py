@@ -49,10 +49,8 @@ def testArticleReplicasUseAidAsStableKey():
     assert any({column.name for column in constraint.columns} == {"aid"} for constraint in BeRead.__table__.constraints if constraint.__class__.__name__ == "UniqueConstraint")
 
 
-def testBeReadTotalsDistinguishPhysicalReplicasFromLogicalArticles():
-    counts = {("science", DatabaseFragment.DBMS1): 3, ("science", DatabaseFragment.DBMS2): 3, ("technology", DatabaseFragment.DBMS2): 2}
-    logical, physical = beReadTotals(counts)
-    assert (logical, physical) == (5, 8)
-    assert counts[("science", DatabaseFragment.DBMS1)] == 3
-    assert counts[("science", DatabaseFragment.DBMS2)] == 3
-    assert counts[("technology", DatabaseFragment.DBMS2)] == 2
+def testBeReadTotalsCountLogicalAidsOnceAndKeepPhysicalReplicas():
+    science_aids = {f"science-{index}" for index in range(4405)}
+    technology_aids = {f"technology-{index}" for index in range(5595)}
+    fragment_aids = {("science", DatabaseFragment.DBMS1): science_aids, ("science", DatabaseFragment.DBMS2): science_aids.copy(), ("technology", DatabaseFragment.DBMS2): technology_aids}
+    assert beReadTotals(fragment_aids) == (10000, 14405)

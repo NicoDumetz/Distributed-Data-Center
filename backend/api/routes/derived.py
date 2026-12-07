@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import func, select
+from sqlalchemy import select
 from backend.api.dependencies import getCurrentUser, requireRoles
 from backend.core.errors import InvalidRequest, ResourceNotFound, ServiceUnavailable
 from backend.db.connection import openSession
@@ -27,22 +27,25 @@ def rebuildBeReadRoute(request: Request) -> dict[str, int | str]:
 @router.get("/be-read", response_model=BeReadPage[BeReadResponse], summary="List derived Be-Read aggregates")
 def listBeReadRoute(offset: int = Query(0, ge=0, le=10000), limit: int = Query(20, ge=1, le=100), aid: str | None = None) -> BeReadPage[BeReadResponse]:
     rows = []
-    fragment_counts = {}
+    fragment_aids = {}
     for category in (("science", "technology") if aid is None else (course_catalog.getArticle(aid).category,)):
         fragments = beReadFragments(category)
         for index, fragment in enumerate(fragments):
             with openSession(fragment) as session:
-                query, count_query = select(BeRead), select(func.count()).select_from(BeRead)
+                query = select(BeRead)
                 if aid:
-                    query, count_query = query.where(BeRead.aid == aid), count_query.where(BeRead.aid == aid)
+                    query = query.where(BeRead.aid == aid)
                 if index == 0:
                     rows.extend(session.scalars(query.order_by(BeRead.aid).limit(offset + limit)).all())
-                fragment_counts[(category, fragment)] = session.scalar(count_query) or 0
+                aid_query = select(BeRead.aid)
+                if aid:
+                    aid_query = aid_query.where(BeRead.aid == aid)
+                fragment_aids[(category, fragment)] = set(session.scalars(aid_query))
     unique = {row.aid: row for row in rows}
     items = [BeReadResponse.model_validate(row) for row in sorted(unique.values(), key=lambda row: row.aid)[offset:offset + limit]]
     if aid and not items:
         raise ResourceNotFound("Be-Read aggregate has not been computed")
-    total, physical_total = course_catalog.beReadTotals(fragment_counts)
+    total, physical_total = course_catalog.beReadTotals(fragment_aids)
     return BeReadPage(items=items, total=total, physical_total=physical_total, offset=offset, limit=limit)
 
 
