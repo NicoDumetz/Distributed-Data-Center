@@ -17,57 +17,113 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
 import os
-from threading import Lock
+from contextvars import ContextVar
 from uuid import uuid4
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.mysql import insert
+from sqlalchemy.exc import IntegrityError
 from backend.core.errors import InvalidRequest, ResourceNotFound, ServiceUnavailable
 from backend.core.config import loadSettings
-from backend.db.connection import getDestinationEngine, getEngine
+from backend.db.connection import getDestinationEngine, getEngine, openGlobalSession
 from backend.db.course_models import Article, BeRead, DatabaseRegistry, PopularRank, Read, User
-from backend.db.models import Account, AuditLog
+from backend.db.models import Account, AuditLog, MigrationOperation
 from backend.db.sharding import DatabaseFragment
+from backend.db.upserts import updateOnDuplicate
 from backend.storage import storage
 from backend.storage.webhdfs import WebHdfsStorage
 
 logger = logging.getLogger(__name__)
-_lock, _executor, _active, _latest = Lock(), ThreadPoolExecutor(max_workers=1, thread_name_prefix="dc2-migration"), None, None
-_operations: dict[str, dict[str, object]] = {}
+_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dc2-migration")
+_lease_owner: ContextVar[str | None] = ContextVar("dc_migration_lease_owner", default=None)
+LEASE_SECONDS = 900
 COURSE_MODELS = (User, Article, Read, BeRead, PopularRank)
 
 
 def startMigration(user_id: int) -> dict[str, object]:
-    global _active, _latest
-    with _lock:
-        if _active is not None and _operations[_active]["status"] in {"queued", "running"}:
-            raise InvalidRequest("A data-center migration is already running")
-        operation_id = uuid4().hex
-        _operations[operation_id] = {"operation_id": operation_id, "status": "queued", "stage": "queued", "tables": [], "files": {"copied": 0, "verified": 0, "bytes": 0}, "started_at": datetime.now(timezone.utc), "updated_at": datetime.now(timezone.utc)}
-        _active = _latest = operation_id
-        _executor.submit(runMigration, operation_id, user_id)
-        return dict(_operations[operation_id])
+    try:
+        with openGlobalSession() as session, session.begin():
+            operation_id = createOrResumeOperation(session)
+    except IntegrityError:
+        with openGlobalSession() as session:
+            operation_id = session.scalar(select(MigrationOperation.operation_id).where(MigrationOperation.active_slot == 1))
+        if operation_id is None:
+            raise ServiceUnavailable("Could not create or locate the active migration operation")
+    owner = uuid4().hex
+    if claimMigration(operation_id, owner):
+        _executor.submit(runMigration, operation_id, user_id, owner)
+    return getMigration(operation_id)
+
+
+def createOrResumeOperation(session) -> str:
+    operation = session.scalar(select(MigrationOperation).where(MigrationOperation.active_slot == 1))
+    if operation is None:
+        operation = session.scalar(select(MigrationOperation).where(MigrationOperation.status == "failed").order_by(MigrationOperation.started_at.desc()).limit(1))
+        if operation is not None:
+            operation.status, operation.stage, operation.active_slot = "queued", "retry requested", 1
+            operation.lease_owner, operation.lease_until, operation.completed_at = None, None, None
+            operation.error_type, operation.error_message = None, None
+        else:
+            operation = MigrationOperation(operation_id=uuid4().hex, source_data_center="dc1", destination_data_center="dc2", status="queued", stage="queued", progress={"tables": [], "files": {"copied": 0, "verified": 0, "bytes": 0}}, active_slot=1)
+            session.add(operation)
+            session.flush()
+    return operation.operation_id
 
 
 def getMigration(operation_id: str | None = None) -> dict[str, object]:
-    with _lock:
-        selected = operation_id or _active or _latest
-        if selected is None or selected not in _operations:
+    with openGlobalSession() as session:
+        if operation_id:
+            operation = session.scalar(select(MigrationOperation).where(MigrationOperation.operation_id == operation_id))
+        else:
+            operation = session.scalar(select(MigrationOperation).where(MigrationOperation.active_slot == 1))
+            if operation is None:
+                operation = session.scalar(select(MigrationOperation).order_by(MigrationOperation.started_at.desc()).limit(1))
+        if operation is None:
             raise ResourceNotFound("No data-center migration state is available")
-        return dict(_operations[selected])
+        return serializeMigration(operation)
 
 
 def updateMigration(operation_id: str, **changes: object) -> None:
-    with _lock:
-        _operations[operation_id].update(changes, updated_at=datetime.now(timezone.utc))
+    owner = _lease_owner.get()
+    if owner is None:
+        raise RuntimeError("Migration updates require the active worker lease")
+    with openGlobalSession() as session, session.begin():
+        operation = session.scalar(select(MigrationOperation).where(MigrationOperation.operation_id == operation_id, MigrationOperation.lease_owner == owner))
+        if operation is None:
+            raise ServiceUnavailable("Migration worker lease expired or was replaced")
+        progress = dict(operation.progress or {})
+        for key in ("tables", "files", "current_table", "rows_copied"):
+            if key in changes:
+                progress[key] = changes.pop(key)
+        operation.progress = progress
+        for key in ("status", "stage", "error_type", "error_message"):
+            if key in changes:
+                setattr(operation, key, changes[key])
+        if operation.status in {"completed", "failed"}:
+            operation.active_slot, operation.lease_owner, operation.lease_until = None, None, None
+            operation.completed_at = datetime.now(timezone.utc)
+        else:
+            operation.lease_until = datetime.now(timezone.utc) + timedelta(seconds=LEASE_SECONDS)
+        operation.updated_at = datetime.now(timezone.utc)
 
 
-def runMigration(operation_id: str, user_id: int) -> None:
-    global _active
+def claimMigration(operation_id: str, owner: str) -> bool:
+    now = datetime.now(timezone.utc)
+    with openGlobalSession() as session, session.begin():
+        result = session.execute(update(MigrationOperation).where(MigrationOperation.operation_id == operation_id, MigrationOperation.active_slot == 1, MigrationOperation.status.in_(("queued", "running")), (MigrationOperation.lease_until.is_(None) | (MigrationOperation.lease_until < now))).values(status="running", stage="resuming", lease_owner=owner, lease_until=now + timedelta(seconds=LEASE_SECONDS)))
+        return result.rowcount == 1
+
+
+def serializeMigration(operation: MigrationOperation) -> dict[str, object]:
+    return {"operation_id": operation.operation_id, "source_data_center": operation.source_data_center, "destination_data_center": operation.destination_data_center, "status": operation.status, "stage": operation.stage, **(operation.progress or {}), "started_at": operation.started_at, "updated_at": operation.updated_at, "completed_at": operation.completed_at, "error_type": operation.error_type, "error_message": operation.error_message, "source_preserved": True, "routing_switched": False}
+
+
+def runMigration(operation_id: str, user_id: int, owner: str) -> None:
+    token = _lease_owner.set(owner)
     try:
         updateMigration(operation_id, status="running", stage="validating destination")
         destination_hdfs = configuredDestinationHdfs()
@@ -79,13 +135,13 @@ def runMigration(operation_id: str, user_id: int) -> None:
             tables.append({"table": model.__tablename__, "source": source_fragment.value, "destination": destination_fragment.value, "rows": count, "sha256": digest, "state": "VERIFIED"})
             updateMigration(operation_id, stage=f"copied {model.__tablename__}", tables=list(tables))
         files = transferArticleFiles(destination_hdfs, operation_id)
-        updateMigration(operation_id, status="completed", stage="verified; source and API routing unchanged", tables=tables, files=files, completed_at=datetime.now(timezone.utc), source_preserved=True, routing_switched=False)
+        updateMigration(operation_id, status="completed", stage="verified; source and API routing unchanged", tables=tables, files=files)
         from backend.services.audit import recordAudit
 
         recordAudit(user_id, "dc.migration", "data_center", "dc2", "SUCCESS", {"operation": "dc.migration", "result": "completed", "article_count": sum(item["rows"] for item in tables if item["table"] == "articles"), "copies_created": len(tables)})
     except Exception as error:
         logger.exception("Inter-data-center migration failed")
-        updateMigration(operation_id, status="failed", stage="partial; rerun to resume idempotently", error_type=type(error).__name__, source_preserved=True, routing_switched=False)
+        updateMigration(operation_id, status="failed", stage="partial; rerun to resume idempotently", error_type=type(error).__name__, error_message=f"Migration stopped with {type(error).__name__}; retry to resume the idempotent copy")
         try:
             from backend.services.audit import recordAudit
 
@@ -93,9 +149,7 @@ def runMigration(operation_id: str, user_id: int) -> None:
         except Exception:
             logger.exception("Could not audit inter-data-center migration failure")
     finally:
-        with _lock:
-            if _active == operation_id:
-                _active = None
+        _lease_owner.reset(token)
 
 
 def configuredDestinationHdfs() -> WebHdfsStorage:
@@ -187,8 +241,8 @@ def transferTable(source_fragment: DatabaseFragment, destination_fragment: Datab
 def writeBatch(engine, table, batch: list[dict[str, object]]) -> int:
     with engine.begin() as connection:
         statement = insert(table).values(batch)
-        keys = [column.name for column in table.columns if column.name not in {item.name for item in table.primary_key.columns}]
-        connection.execute(statement.on_duplicate_key_update(**{key: statement.inserted[key] for key in keys}))
+        keys = [column.key for column in table.columns if column not in table.primary_key.columns]
+        connection.execute(updateOnDuplicate(statement, table, keys))
     return len(batch)
 
 

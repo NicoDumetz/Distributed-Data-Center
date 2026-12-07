@@ -17,6 +17,7 @@
 
 from datetime import datetime, timezone
 import json
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
@@ -39,12 +40,44 @@ class WebHdfsStorage:
         self.base_url = settings.hdfs_webhdfs_url
         self.user = settings.hdfs_webhdfs_user
         self.timeout = settings.hdfs_webhdfs_timeout
-        configured_ports = {1: settings.hdfs_datanode1_port, 2: settings.hdfs_datanode2_port, 3: settings.hdfs_datanode3_port}
-        self.data_nodes = {f"datanode{number}": ("localhost", configured_ports.get(number, 19863 + number)) for number in range(1, settings.hdfs_max_datanodes + 1)}
+        configured_nodes = {1: (settings.hdfs_datanode1_host, settings.hdfs_datanode1_port), 2: (settings.hdfs_datanode2_host, settings.hdfs_datanode2_port), 3: (settings.hdfs_datanode3_host, settings.hdfs_datanode3_port)}
+        self.data_nodes = {f"datanode{number}": configured_nodes.get(number, (f"datanode{number}" if settings.hdfs_client_mode == "compose" else "127.0.0.1", 9864 if settings.hdfs_client_mode == "compose" else 19863 + number)) for number in range(1, settings.hdfs_max_datanodes + 1)}
+        self.client_mode = settings.hdfs_client_mode
+        self.safe_mode_wait_seconds = settings.hdfs_safe_mode_wait_seconds
+        self.safe_mode_poll_seconds = settings.hdfs_safe_mode_poll_seconds
         self.opener = build_opener(NoRedirectHandler())
 
     def health(self) -> None:
         self._request("GET", "/", {"op": "GETHOMEDIRECTORY"})
+
+    def isSafeMode(self) -> bool:
+        try:
+            info = self._jmxBean("Hadoop:service=NameNode,name=NameNodeInfo")
+            state = info.get("Safemode")
+            if not isinstance(state, str):
+                raise ValueError("NameNode omitted Safemode")
+        except (OSError, URLError, ValueError, TypeError) as error:
+            raise ServiceUnavailable("Could not determine NameNode safe-mode state") from error
+        normalized = state.strip().lower()
+        if normalized in {"", "off", "safe mode is off"}:
+            return False
+        return True
+
+    def waitForSafeModeExit(self, timeout_seconds: int | None = None) -> None:
+        timeout = self.safe_mode_wait_seconds if timeout_seconds is None else timeout_seconds
+        deadline = time.monotonic() + timeout
+        last_error = None
+        while True:
+            try:
+                if not self.isSafeMode():
+                    return
+            except ServiceUnavailable as error:
+                last_error = error
+            if time.monotonic() >= deadline:
+                if last_error:
+                    raise ServiceUnavailable(f"Could not determine NameNode safe-mode state within {timeout} seconds") from last_error
+                raise ServiceUnavailable(f"NameNode remained in safe mode for {timeout} seconds")
+            time.sleep(min(self.safe_mode_poll_seconds, max(0, deadline - time.monotonic())))
 
     def liveDataNodeCount(self) -> int:
         try:
@@ -185,6 +218,13 @@ class WebHdfsStorage:
         payload = json.loads(self._request("GET", path, {"op": "GETFILESTATUS"}))
         return int(payload["FileStatus"]["length"])
 
+    def fileChecksum(self, path: str) -> dict[str, str]:
+        payload = json.loads(self._request("GET", path, {"op": "GETFILECHECKSUM"}))["FileChecksum"]
+        algorithm, checksum = payload.get("algorithm"), payload.get("bytes")
+        if not isinstance(algorithm, str) or not isinstance(checksum, str):
+            raise ServiceUnavailable("NameNode omitted the HDFS file checksum metadata")
+        return {"algorithm": algorithm, "bytes": checksum}
+
     def delete(self, path: str) -> None:
         try:
             self._request("DELETE", path, {"op": "DELETE", "recursive": "false"})
@@ -230,4 +270,6 @@ class WebHdfsStorage:
             host, port = self.data_nodes[hostname]
             netloc = f"{host}:{port}"
             return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        if self.client_mode == "host" and hostname.lower() in {"localhost", "::1"}:
+            return urlunsplit((parts.scheme, f"127.0.0.1:{parts.port}" if parts.port else "127.0.0.1", parts.path, parts.query, parts.fragment))
         return url

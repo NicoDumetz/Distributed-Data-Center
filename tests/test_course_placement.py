@@ -1,7 +1,7 @@
 from collections import defaultdict
 from backend.db.course_models import Article, BeRead
 from backend.db.sharding import DatabaseFragment, articleFragments, beReadFragments, popularRankFragment, readFragment, selectUserFragment
-from backend.services.course_catalog import aggregateReadRecord, topPopularAids
+from backend.services.course_catalog import aggregateReadRecord, beReadTotals, topPopularAids
 
 
 def test_courseFragmentAndReplicaRules():
@@ -47,3 +47,12 @@ def testArticleReplicasUseAidAsStableKey():
     assert [column.name for column in Article.__table__.primary_key.columns] == ["aid"]
     assert [column.name for column in BeRead.__table__.primary_key.columns] == ["id"]
     assert any({column.name for column in constraint.columns} == {"aid"} for constraint in BeRead.__table__.constraints if constraint.__class__.__name__ == "UniqueConstraint")
+
+
+def testBeReadTotalsDistinguishPhysicalReplicasFromLogicalArticles():
+    counts = {("science", DatabaseFragment.DBMS1): 3, ("science", DatabaseFragment.DBMS2): 3, ("technology", DatabaseFragment.DBMS2): 2}
+    logical, physical = beReadTotals(counts)
+    assert (logical, physical) == (5, 8)
+    assert counts[("science", DatabaseFragment.DBMS1)] == 3
+    assert counts[("science", DatabaseFragment.DBMS2)] == 3
+    assert counts[("technology", DatabaseFragment.DBMS2)] == 2

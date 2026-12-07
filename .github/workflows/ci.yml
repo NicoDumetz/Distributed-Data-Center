@@ -134,6 +134,10 @@ jobs:
         run: |
           python -m alembic -c alembic.ini upgrade head
       - run: python -m pytest -m integration -q
+      - name: Verify fresh standby initialization with isolated volumes
+        env:
+          RUN_STANDBY_COMPOSE_TEST: "1"
+        run: python -m pytest tests/test_standby_compose.py -q
       - if: always()
         run: |
           docker compose --profile dbms-expansion --profile dbms-standby -f infra/compose.yaml logs --no-color

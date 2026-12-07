@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 import pytest
 from sqlalchemy import select
 from backend.db.connection import openSession
-from backend.db.course_models import Article, Read, User
+from backend.db.course_models import Article, BeRead, Read, User
 from backend.db.sharding import DatabaseFragment, articleFragments, readFragment, selectUserFragment
 from backend.schemas.users import UserCreate
 from backend.services.users import createUser
@@ -174,6 +174,23 @@ def testHdfsContentAndDatabaseMonitoring(client):
     assert monitoring.status_code == 200
     assert monitoring.json()["science_article_replica"]["consistent"] is True
     assert all(item["status"] == "ok" for item in monitoring.json()["dbms"])
+
+
+def testGlobalBeReadCountsLogicalArticlesAndExposesPhysicalRows(client):
+    before = client.get("/be-read?limit=100").json()
+    science_id, technology_id = f"be-read-science-{uuid.uuid4().hex[:8]}", f"be-read-tech-{uuid.uuid4().hex[:8]}"
+    values = {"timestamp": "1506332297000", "read_num": 1, "read_uid_list": ["synthetic"], "comment_num": 0, "comment_uid_list": [], "agree_num": 0, "agree_uid_list": [], "share_num": 0, "share_uid_list": []}
+    with openSession(DatabaseFragment.DBMS1) as session, session.begin():
+        session.add(BeRead(id=f"br:{science_id}", aid=science_id, **values))
+    with openSession(DatabaseFragment.DBMS2) as session, session.begin():
+        session.add_all((BeRead(id=f"br:{science_id}", aid=science_id, **values), BeRead(id=f"br:{technology_id}", aid=technology_id, **values)))
+    with openSession(DatabaseFragment.DBMS1) as first, openSession(DatabaseFragment.DBMS2) as second:
+        assert first.query(BeRead).filter(BeRead.aid == science_id).count() == 1
+        assert second.query(BeRead).filter(BeRead.aid.in_((science_id, technology_id))).count() == 2
+    after = client.get("/be-read?limit=100").json()
+    assert after["total"] == before["total"] + 2
+    assert after["physical_total"] == before["physical_total"] + 3
+    assert {item["aid"] for item in after["items"]} >= {science_id, technology_id}
 
 
 def testCourseGeneratorSqlLoadIsStreamingAndIdempotent(client, tmp_path: Path):

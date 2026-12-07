@@ -26,3 +26,7 @@ class Page(BaseModel, Generic[T]):
     total: int = Field(description="Total matching records before pagination")
     offset: int
     limit: int
+
+
+class BeReadPage(Page[T], Generic[T]):
+    physical_total: int = Field(description="Physical rows across all assigned DBMS fragments, including Science replicas")

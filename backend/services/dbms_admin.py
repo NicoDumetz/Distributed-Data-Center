@@ -26,6 +26,7 @@ from backend.core.errors import InvalidRequest, ResourceNotFound, ServiceUnavail
 from backend.db.connection import getEngine, getExpansionEngine, openSession
 from backend.db.course_models import Article, BeRead, DatabaseRegistry
 from backend.db.sharding import DatabaseFragment
+from backend.db.upserts import updateOnDuplicate
 
 logger = logging.getLogger(__name__)
 _operation_lock = Lock()
@@ -103,7 +104,7 @@ def writeRows(target, model, rows: list[dict[str, object]]) -> int:
     with target.begin() as connection:
         statement = insert(model).values(rows)
         keys = [attribute.key for attribute in model.__mapper__.column_attrs if attribute.key != "id"]
-        connection.execute(statement.on_duplicate_key_update(**{key: statement.inserted[key] for key in keys}))
+        connection.execute(updateOnDuplicate(statement, model, keys))
     return len(rows)
 
 

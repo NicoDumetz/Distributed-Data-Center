@@ -26,6 +26,7 @@ from backend.db.connection import openSession
 from backend.db.course_models import Article, BeRead, PopularRank, Read, User, currentCourseTimestamp
 from backend.db.repositories.course import findArticle, findRead, findUser, listArticles, listReads, listUsers
 from backend.db.sharding import DatabaseFragment, articleFragments, beReadFragments, popularRankFragment, readFragment, selectUserFragment
+from backend.db.upserts import updateOnDuplicate
 from backend.schemas.common import Page
 from backend.schemas.course import ArticleInput, ArticleResponse, CourseUserInput, CourseUserResponse, JoinedReadResponse, PopularRankResponse, ReadInput, ReadResponse
 from backend.services.pagination import createPage, validatePage
@@ -272,7 +273,7 @@ def rebuildBeRead() -> dict[str, int]:
         with openSession(fragment) as session, session.begin():
             for start in range(0, len(rows), 250):
                 statement = insert(BeRead).values(rows[start:start + 250])
-                statement = statement.on_duplicate_key_update(**{key: statement.inserted[key] for key in rows[start] if key != "id"})
+                statement = updateOnDuplicate(statement, BeRead, [key for key in rows[start] if key != "id"])
                 session.execute(statement)
     return {"articles": written, "science_copies_written": copies}
 
@@ -305,7 +306,7 @@ def rebuildPopularRank() -> dict[str, list[str]]:
         fragment = popularRankFragment(granularity)
         with openSession(fragment) as session, session.begin():
             statement = insert(PopularRank).values(id=granularity, timestamp=currentCourseTimestamp(), temporal_granularity=granularity, article_aid_list=ranked)
-            session.execute(statement.on_duplicate_key_update(article_aid_list=statement.inserted.article_aid_list, timestamp=statement.inserted.timestamp))
+            session.execute(updateOnDuplicate(statement, PopularRank, ("article_aid_list", "timestamp")))
         results[granularity] = ranked
     return results
 
@@ -341,3 +342,9 @@ def aggregateReadRecord(aggregates: dict[str, dict[str, object]], uid: str, aid:
 
 def topPopularAids(scores: dict[str, int]) -> list[str]:
     return [aid for aid, _ in sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:5]]
+
+
+def beReadTotals(fragment_counts: dict[tuple[str, DatabaseFragment], int]) -> tuple[int, int]:
+    physical = sum(fragment_counts.values())
+    logical = sum(fragment_counts.get((category, fragments[0]), 0) for category, fragments in (("science", articleFragments("science")), ("technology", articleFragments("technology"))))
+    return logical, physical

@@ -21,7 +21,7 @@ python -m uvicorn backend.main:app --reload
 
 ## Course schema and placement
 
-The single Alembic revision, `0001_initial_schema`, describes the final course schema. `upgrade head` connects to DBMS1 and DBMS2; the five course tables exist on both, while `accounts`, `audit_logs`, and `database_registry` are created only on DBMS1.
+The initial Alembic revision 0001_initial_schema describes the course schema. Revision 0002_persistent_operations is additive and creates only technical metadata tables on DBMS1; it does not rewrite course tables or existing rows. upgrade head connects to both DBMSs; the five course tables exist on both, while accounts, audit_logs, database_registry, migration_operations, and hdfs_content_checksums exist only on DBMS1.
 
 | Table | Placement |
 | --- | --- |
@@ -46,7 +46,7 @@ bsdtar -xf Sujet/db-generation.rar -C /tmp/db-generation
 
 The relational scripts produce `user.sql`, `article.sql`, and `user_read.sql`, plus `articles/article{aid}/` content folders. Each SQL file has DDL followed by an `INSERT INTO ... VALUES` block, one double-quoted tuple per line, then `UNLOCK TABLES`. The loader parses only those INSERT blocks; it never executes SQL DDL/DROP statements. Text files are named `text_a{aid}.txt`; images use `image_a{aid}_{n}.jpg`; optional videos use `video_a{aid}_video.flv`.
 
-The scripts have no size CLI flags: they each generate 10,000 users, 10,000 articles, and 1,000,000 reads. The 10G/50G/100G variants change the video probability to 5%/40%/90%, respectively. This differs from the tutorial's general 5% claim. The actual source creates one to three images per article, also differing from the tutorial's one-to-five claim. These scripts can create very large outputs; do not run them casually.
+The scripts have no size CLI flags: they each generate 10,000 users, 10,000 articles, and 1,000,000 reads. The 10G/50G/100G variants change the video probability to 5%/40%/90%, respectively. This differs from the tutorial's general 5% claim. The actual source creates one to three images per article, also differing from the tutorial's one-to-five claim. A separately customized 20 GB dataset made by changing video probability is not a standard generator variant. These scripts can create very large outputs; do not run them casually.
 
 After schema migration and HDFS startup, load a directory produced by a script:
 
@@ -54,7 +54,9 @@ After schema migration and HDFS startup, load a directory produced by a script:
 python -m backend.cli load-data --generator-dir /tmp/db-generation --batch-size 500 --max-file-bytes 134217728
 ```
 
-The loader streams SQL rows and writes bounded batches (1–5000 rows; default 500). It uploads one content file at a time; `--max-file-bytes` defaults to 128 MiB. Identical SQL rows and matching HDFS content are counted as skipped; changed SQL values are upserted, and changed file bytes replace the same article path. SQL and HDFS are not one transaction: reports separate SQL row failures from content-file failures, and rerunning retries content transfers. An article's metadata can exist while one of its HDFS files is missing; check `content_failures` before considering a load complete. The report includes rows read/written/skipped/failed, per-DBMS placements, replicated rows, and files uploaded/skipped/failed.
+The loader first waits for the NameNode to leave safe mode (default 300 seconds; configurable with HDFS_SAFE_MODE_WAIT_SECONDS). It streams SQL rows and writes bounded batches (1–5000 rows; default 500). Source files are SHA-256 hashed in 1 MiB chunks; HDFS transient errors use bounded exponential retries (HDFS_RETRY_ATTEMPTS, HDFS_RETRY_BACKOFF_SECONDS). After a confirmed upload, DBMS1's checksum registry stores the source SHA-256 plus the NameNode's HDFS checksum algorithm/value and file length. On later retries, the loader checks source SHA-256, HDFS length, and the actual HDFS checksum metadata; it does not download existing file contents. The HDFS checksum is a Hadoop block checksum, not a SHA-256 and is never compared to the source SHA-256. An existing file without a trusted registry entry is overwritten from the source once, even if its length matches; this establishes a trustworthy baseline without downloading it from HDFS. New writes are checked for expected length and checksum availability before saving the registry record. If an HDFS object changes after its baseline was recorded, checksum comparison detects it and the loader rewrites it. Identical SQL rows and indexed HDFS content are skipped; changed SQL values are upserted. SQL and HDFS are not one transaction: reports separate row and file failures, and retries are idempotent. Check content_failures before considering a load complete.
+
+For FastAPI on the host, use HDFS_CLIENT_MODE=host, NameNode URL http://127.0.0.1:9870, DataNode hosts 127.0.0.1, and published ports 19864/19865. For FastAPI inside the same Compose network, use HDFS_CLIENT_MODE=compose, HDFS_WEBHDFS_URL=http://namenode:9870, DataNode hosts datanode1/datanode2, and internal DataNode port 9864. Do not use localhost for container-to-container HDFS traffic.
 
 ## API
 
@@ -74,7 +76,7 @@ List endpoints accept `offset` and `limit` (maximum 100). Article uploads accept
 
 ### Derived data rules
 
-The course materials do not define aggregation windows or a Popular-Rank score. Be-Read is therefore a repeatable, global aggregation of all Read rows: `readNum` and action counters count events; each UID list is sorted and unique. Popular-Rank uses `read events + agree events + comment events + share events`, sorts ties by `aid`, and returns at most five article IDs. Daily uses the UTC day containing the latest source Read timestamp; weekly and monthly use the seven- and thirty-day windows ending at that timestamp. Anchoring to source data keeps results reproducible for the generator's historical timestamps. Rank retrieval also returns article records, including HDFS references. Rebuilds are idempotent upserts but can partially complete across DBMSs; rerun after resolving a failure.
+The course materials do not define aggregation windows or a Popular-Rank score. Be-Read is therefore a repeatable, global aggregation of all Read rows: `readNum` and action counters count events; each UID list is sorted and unique. GET /be-read returns `total` as the logical number of matching articles and `physical_total` as the row count including replicas. Its query reads one canonical copy per logical result and counts each assigned fragment separately. Popular-Rank uses `read events + agree events + comment events + share events`, sorts ties by `aid`, and returns at most five article IDs. Daily uses the UTC day containing the latest source Read timestamp; weekly and monthly use the seven- and thirty-day windows ending at that timestamp. Anchoring to source data keeps results reproducible for the generator's historical timestamps. Rank retrieval also returns article records, including HDFS references. Rebuilds are idempotent upserts but can partially complete across DBMSs; rerun after resolving a failure.
 
 ## DBMS observability
 
@@ -86,7 +88,7 @@ These are local coursework mechanisms, not production-grade failover or orchestr
 
 ### Standby
 
-`infra/mysql/` configures one MySQL replica for each primary with GTID replication and read-only state. Start the configured services with `./dev.sh standby`. `GET /admin/monitoring/databases/standby` reports replication status and lag. Promotion requires reviewing this report and explicitly posting `{"confirm":true}` to `/admin/monitoring/databases/{DBMS1|DBMS2}/standby/promote`. The API checks replication and table digests, fences the primary, then makes the standby writable. It does not update `.env` or reroute the running API: update the matching host/port and restart FastAPI before writes. If promotion fails after fencing, the primary remains fenced for operator recovery. No automatic failover or failback is implemented.
+infra/mysql configures one MySQL 8.4 replica for each primary with GTID replication. Fresh standby initialization imports the source database and configures replication before setting read_only and super_read_only; GET_SOURCE_PUBLIC_KEY=1 enables caching_sha2_password key retrieval. The init scripts are executable. Start with ./dev.sh standby. GET /admin/monitoring/databases/standby reports replication status and lag. Promotion requires reviewing the report and explicitly posting {"confirm":true} to /admin/monitoring/databases/{DBMS1|DBMS2}/standby/promote. The API checks replication and table digests, fences the primary, then makes the standby writable. It does not update .env or reroute the API: update the matching host/port and restart FastAPI before writes. If promotion fails after fencing, the primary remains fenced for operator recovery. No automatic failover or failback is implemented.
 
 ### DBMS expansion and retirement
 
@@ -94,7 +96,7 @@ These are local coursework mechanisms, not production-grade failover or orchestr
 
 ### Inter-data-center copy
 
-`infra/compose.dc2.yaml` defines a separately configured destination. Start it with `docker compose --project-name dc2 --env-file .env -f infra/compose.dc2.yaml up -d --wait`. Configure `DC2_*` in `.env`. `POST /admin/migrations/interdc` starts a bounded, idempotent copy of assigned MySQL fragments and `/articles` HDFS files; poll `GET /admin/migrations/interdc` or `GET /admin/migrations/interdc/{operation_id}`. It verifies row counts and SHA-256, preserves the source, and does not change routing. Progress is in memory and is lost if FastAPI restarts; retry to resume. No live cutover or automatic source deletion is implemented. These optional workflows are described in code but have not been verified against live database services in this environment.
+infra/compose.dc2.yaml defines a separately configured destination. Start it with docker compose --project-name dc2 --env-file .env -f infra/compose.dc2.yaml up -d --wait. Configure DC2_* in .env. POST /admin/migrations/interdc starts or resumes a bounded copy of assigned MySQL fragments and /articles HDFS files; poll GET /admin/migrations/interdc or GET /admin/migrations/interdc/{operation_id}. Progress, errors, lease, and source/destination identifiers are stored in DBMS1's migration_operations table. A unique active-operation slot plus an expiring database lease prevents concurrent workers from claiming the same migration; retrying after a worker/app restart resumes the idempotent copy. It verifies row counts and SHA-256, preserves the source, and does not change routing. No live cutover or automatic source deletion is implemented.
 
 ## Database-only reset
 
@@ -104,7 +106,7 @@ The old PACS data can be discarded. To reinitialize only the configured applicat
 ./scripts/reset-course-db.sh
 ```
 
-The script requires typing the exact database name, writes `mysqldump` backups under `backups/`, drops/recreates only `MYSQL_DATABASE` on DBMS1 and DBMS2, and applies the sole `0001_initial_schema` Alembic revision. It does not touch HDFS, Docker volumes, or create an admin login. Review and retain the generated backups. To remove old PACS HDFS files, first inspect with `hdfs dfs -ls -R /pacs`; only if confirmed disposable, remove that path explicitly with `hdfs dfs -rm -r /pacs`. Do not use `docker compose down --volumes` for this reset.
+The script requires interactive confirmation of the exact database name. For automation, --yes is explicit and prints both database targets before backup or reset. A piped confirmation without --yes is rejected. It writes mysqldump backups under backups/, drops/recreates only MYSQL_DATABASE on DBMS1 and DBMS2, then applies Alembic head. It does not touch HDFS, Docker volumes, or create an admin login. Review and retain generated backups. Do not use docker compose down --volumes for this reset.
 
 ## Development checks
 
@@ -114,7 +116,7 @@ ruff check backend docker_manager tests
 python -m pytest -m "not integration" -q
 ```
 
-Reduced synthetic integration tests are opt-in with `RUN_INTEGRATION_TESTS=1`. They require configured MySQL/HDFS and optional DBMS3, standby, and DC2 services. No CI or test command should generate the course's 10 GB+ datasets or delete existing volumes.
+Reduced synthetic integration tests are opt-in with RUN_INTEGRATION_TESTS=1. The fresh-standby startup integration uses RUN_STANDBY_COMPOSE_TEST=1 to create a randomly named isolated Compose project and temporary MySQL volumes; cleanup is scoped to that project. Tests must not run the full course generator or touch an existing service/volume.
 
 ## Backend layout
 

@@ -17,15 +17,20 @@
 
 import csv
 from collections import defaultdict
+import hashlib
 import logging
 from pathlib import Path, PurePosixPath
 import re
+import time
 from sqlalchemy import select
 from sqlalchemy.dialects.mysql import insert
-from backend.core.errors import InvalidRequest
+from backend.core.errors import InvalidRequest, ServiceUnavailable
 from backend.db.connection import openSession
 from backend.db.course_models import Article, Read, User
 from backend.db.sharding import DatabaseFragment, articleFragments, readFragment, selectUserFragment
+from backend.db.upserts import updateOnDuplicate
+from backend.db.repositories.hdfs_checksums import getHdfsChecksum, saveHdfsChecksum
+from backend.core.config import loadSettings
 from backend.storage import storage
 
 logger = logging.getLogger(__name__)
@@ -45,6 +50,7 @@ def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_by
     if batch_size < 1 or batch_size > 5000 or max_file_bytes < 1:
         raise InvalidRequest("batch-size must be 1-5000 and max-file-bytes must be positive")
     generator_dir = generator_dir.resolve()
+    storage.waitForSafeModeExit()
     user_regions = loadUserRegionMap(generator_dir / "user.sql")
     report: dict[str, object] = {"rows_read": defaultdict(int), "rows_written": defaultdict(int), "placements": defaultdict(int), "replicated_rows": 0, "rows_skipped": 0, "rows_failed": 0, "files_uploaded": 0, "files_skipped": 0, "files_failed": 0, "content_failures": [], "errors": [], "user_regions": user_regions, "ready_article_aids": set()}
     for name, config in SQL_TABLES.items():
@@ -178,7 +184,7 @@ def flushGeneratorBatch(name: str, batch: list[dict[str, object]], model, report
                     if saved is not None and all(getattr(saved, key) == value for key, value in row.items()):
                         identical_copies[recordKey(model, row)] += 1
                 statement = insert(model).values(rows)
-                session.execute(statement.on_duplicate_key_update(**{key: statement.inserted[key] for key in UPDATE_FIELDS[name]}))
+                session.execute(updateOnDuplicate(statement, model, UPDATE_FIELDS[name]))
         except Exception as error:
             report["rows_failed"] += len(batch)
             report["errors"].append({"table": name, "fragment": fragment.value, "row_count": len(rows), "state": "FAILED_OR_PARTIAL", "error": type(error).__name__})
@@ -240,15 +246,53 @@ def uploadArticleFile(generator_dir: Path, aid: str, name: str, max_file_bytes: 
     source = (root / Path(*relative.parts)).resolve()
     if not source.is_relative_to(root) or not source.is_file():
         raise InvalidRequest("A generated article content file is missing")
-    if source.stat().st_size > max_file_bytes:
+    source_sha256, source_length = hashSource(source, max_file_bytes)
+    if source_length > max_file_bytes:
         raise InvalidRequest("Generated content exceeds max-file-bytes")
     path = f"/articles/article{aid}/{relative.as_posix()}"
-    storage.mkdirs(path.rsplit("/", 1)[0])
-    content = source.read_bytes()
-    if storage.exists(path) and storage.read(path) == content:
-        return "SKIPPED"
-    storage.put(path, content)
+    if len(path) > 768:
+        raise InvalidRequest("Generated HDFS path exceeds the checksum registry limit")
+    present = retryHdfs(lambda: storage.exists(path))
+    previous = getHdfsChecksum(path) if present else None
+    if present:
+        length = retryHdfs(lambda: storage.fileLength(path))
+        if previous and length == source_length and previous.source_sha256 == source_sha256 and previous.file_length == length:
+            checksum = retryHdfs(lambda: storage.fileChecksum(path))
+            if previous.hdfs_checksum_algorithm == checksum["algorithm"] and previous.hdfs_checksum_bytes == checksum["bytes"]:
+                return "SKIPPED"
+    def writeAndVerify() -> dict[str, str]:
+        storage.mkdirs(path.rsplit("/", 1)[0])
+        storage.put(path, source.read_bytes())
+        actual_length = storage.fileLength(path)
+        actual_checksum = storage.fileChecksum(path)
+        if actual_length != source_length:
+            raise ServiceUnavailable("HDFS file length differs after upload")
+        return actual_checksum
+    checksum = retryHdfs(writeAndVerify)
+    saveHdfsChecksum(path, source_sha256, source_length, checksum)
     return "UPLOADED"
+
+
+def hashSource(path: Path, max_file_bytes: int) -> tuple[str, int]:
+    digest, total = hashlib.sha256(), 0
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            total += len(chunk)
+            if total > max_file_bytes:
+                raise InvalidRequest("Generated content exceeds max-file-bytes")
+            digest.update(chunk)
+    return digest.hexdigest(), total
+
+
+def retryHdfs(operation):
+    settings = loadSettings()
+    for attempt in range(settings.hdfs_retry_attempts):
+        try:
+            return operation()
+        except ServiceUnavailable:
+            if attempt + 1 == settings.hdfs_retry_attempts:
+                raise
+            time.sleep(settings.hdfs_retry_backoff_seconds * (2 ** attempt))
 
 
 def errorRow(filename: str, line_number: int, row: dict[str, str], error: Exception) -> dict[str, object]:

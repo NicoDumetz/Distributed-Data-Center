@@ -4,6 +4,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$ROOT_DIR/.env"
 BACKUP_DIR="$ROOT_DIR/backups"
+source "$ROOT_DIR/scripts/reset-confirmation.sh"
+
+assume_yes=false
+if [[ "${1:-}" == "--yes" && $# -eq 1 ]]; then
+    assume_yes=true
+elif [[ $# -ne 0 ]]; then
+    echo "Usage: $0 [--yes]" >&2
+    exit 2
+fi
 
 if [[ ! -f "$ENV_FILE" ]]; then
     echo "Missing .env. Copy .env.example and configure local MySQL settings first." >&2
@@ -24,13 +33,9 @@ if [[ -z "$dbms1_database" || "$dbms1_database" != "$dbms2_database" || ! "$dbms
     exit 1
 fi
 DATABASE_NAME="$dbms1_database"
-CONFIRM_TEXT="RESET $DATABASE_NAME on DBMS1 and DBMS2"
-
-echo "This backs up and recreates only the MySQL database '$DATABASE_NAME' on DBMS1 and DBMS2."
+echo "This backs up and recreates only the configured application database on DBMS1 and DBMS2."
 echo "Docker volumes and HDFS are left untouched."
-read -r -p "Type '$CONFIRM_TEXT' to continue: " confirmation
-if [[ "$confirmation" != "$CONFIRM_TEXT" ]]; then
-    echo "Reset cancelled."
+if ! confirmDatabaseReset "$DATABASE_NAME" "$assume_yes"; then
     exit 1
 fi
 

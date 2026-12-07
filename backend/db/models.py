@@ -50,3 +50,35 @@ class AuditLog(Base):
     result: Mapped[str] = mapped_column(String(16), nullable=False)
     details: Mapped[dict[str, object] | None] = mapped_column(JSON)
     event_at: Mapped[datetime] = mapped_column(mysql.DATETIME(fsp=6), nullable=False, server_default=func.current_timestamp(6))
+
+
+class MigrationOperation(Base):
+    __tablename__ = "migration_operations"
+    __table_args__ = (UniqueConstraint("active_slot", name="uq_migration_operations_active_slot"), {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"})
+
+    operation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    source_data_center: Mapped[str] = mapped_column(String(64), nullable=False)
+    destination_data_center: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    stage: Mapped[str] = mapped_column(String(255), nullable=False)
+    progress: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False, default=dict)
+    active_slot: Mapped[int | None] = mapped_column()
+    lease_owner: Mapped[str | None] = mapped_column(String(36))
+    lease_until: Mapped[datetime | None] = mapped_column(mysql.DATETIME(fsp=6))
+    started_at: Mapped[datetime] = mapped_column(mysql.DATETIME(fsp=6), nullable=False, server_default=func.current_timestamp(6))
+    updated_at: Mapped[datetime] = mapped_column(mysql.DATETIME(fsp=6), nullable=False, server_default=func.current_timestamp(6), onupdate=func.current_timestamp())
+    completed_at: Mapped[datetime | None] = mapped_column(mysql.DATETIME(fsp=6))
+    error_type: Mapped[str | None] = mapped_column(String(128))
+    error_message: Mapped[str | None] = mapped_column(String(512))
+
+
+class HdfsContentChecksum(Base):
+    __tablename__ = "hdfs_content_checksums"
+    __table_args__ = ({"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"},)
+
+    hdfs_path: Mapped[str] = mapped_column(String(768), primary_key=True)
+    source_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    file_length: Mapped[int] = mapped_column(mysql.BIGINT(unsigned=True), nullable=False)
+    hdfs_checksum_algorithm: Mapped[str] = mapped_column(String(128), nullable=False)
+    hdfs_checksum_bytes: Mapped[str] = mapped_column(String(256), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(mysql.DATETIME(fsp=6), nullable=False, server_default=func.current_timestamp(6), onupdate=func.current_timestamp(6))

@@ -5,7 +5,7 @@ from backend.core.errors import InvalidRequest, ResourceNotFound, ServiceUnavail
 from backend.db.connection import openSession
 from backend.db.course_models import BeRead
 from backend.db.sharding import beReadFragments
-from backend.schemas.common import Page
+from backend.schemas.common import BeReadPage
 from backend.schemas.course import BeReadResponse
 from backend.services import course_catalog
 
@@ -24,25 +24,26 @@ def rebuildBeReadRoute(request: Request) -> dict[str, int | str]:
     return {"state": "COMPLETED", **result}
 
 
-@router.get("/be-read", response_model=Page[BeReadResponse], summary="List derived Be-Read aggregates")
-def listBeReadRoute(offset: int = Query(0, ge=0, le=10000), limit: int = Query(20, ge=1, le=100), aid: str | None = None) -> Page[BeReadResponse]:
+@router.get("/be-read", response_model=BeReadPage[BeReadResponse], summary="List derived Be-Read aggregates")
+def listBeReadRoute(offset: int = Query(0, ge=0, le=10000), limit: int = Query(20, ge=1, le=100), aid: str | None = None) -> BeReadPage[BeReadResponse]:
     rows = []
-    total = 0
+    fragment_counts = {}
     for category in (("science", "technology") if aid is None else (course_catalog.getArticle(aid).category,)):
         fragments = beReadFragments(category)
-        fragment = fragments[0]
-        with openSession(fragment) as session:
-            query, count_query = select(BeRead), select(func.count()).select_from(BeRead)
-            if aid:
-                query, count_query = query.where(BeRead.aid == aid), count_query.where(BeRead.aid == aid)
-            found = list(session.scalars(query.order_by(BeRead.aid).limit(offset + limit)).all())
-            rows.extend(found)
-            total += session.scalar(count_query) or 0
+        for index, fragment in enumerate(fragments):
+            with openSession(fragment) as session:
+                query, count_query = select(BeRead), select(func.count()).select_from(BeRead)
+                if aid:
+                    query, count_query = query.where(BeRead.aid == aid), count_query.where(BeRead.aid == aid)
+                if index == 0:
+                    rows.extend(session.scalars(query.order_by(BeRead.aid).limit(offset + limit)).all())
+                fragment_counts[(category, fragment)] = session.scalar(count_query) or 0
     unique = {row.aid: row for row in rows}
     items = [BeReadResponse.model_validate(row) for row in sorted(unique.values(), key=lambda row: row.aid)[offset:offset + limit]]
     if aid and not items:
         raise ResourceNotFound("Be-Read aggregate has not been computed")
-    return Page(items=items, total=total, offset=offset, limit=limit)
+    total, physical_total = course_catalog.beReadTotals(fragment_counts)
+    return BeReadPage(items=items, total=total, physical_total=physical_total, offset=offset, limit=limit)
 
 
 @router.post("/admin/derived/popular-rank/rebuild", summary="Recompute daily, weekly, and monthly top-five rankings", dependencies=[adminAccess])

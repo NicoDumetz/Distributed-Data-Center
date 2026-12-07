@@ -162,7 +162,7 @@ services:
       MYSQL_SOURCE_ROOT_PASSWORD: ${DBMS1_ROOT_PASSWORD:-local_dbms1_password}
       MYSQL_REPLICATION_USER: ${MYSQL_REPLICATION_USER:-replicator}
       MYSQL_REPLICATION_PASSWORD: ${MYSQL_REPLICATION_PASSWORD:-local_replication_password}
-    command: ["--server-id=11", "--log-bin=mysql-bin", "--relay-log=relay-bin", "--log-replica-updates=ON", "--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--read-only=ON", "--super-read-only=ON"]
+    command: ["--server-id=11", "--log-bin=mysql-bin", "--relay-log=relay-bin", "--log-replica-updates=ON", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
     ports:
       - "${DBMS1_STANDBY_PORT:-3318}:3306"
     volumes:
@@ -182,7 +182,7 @@ services:
       MYSQL_SOURCE_ROOT_PASSWORD: ${DBMS2_ROOT_PASSWORD:-local_dbms2_password}
       MYSQL_REPLICATION_USER: ${MYSQL_REPLICATION_USER:-replicator}
       MYSQL_REPLICATION_PASSWORD: ${MYSQL_REPLICATION_PASSWORD:-local_replication_password}
-    command: ["--server-id=12", "--log-bin=mysql-bin", "--relay-log=relay-bin", "--log-replica-updates=ON", "--gtid-mode=ON", "--enforce-gtid-consistency=ON", "--read-only=ON", "--super-read-only=ON"]
+    command: ["--server-id=12", "--log-bin=mysql-bin", "--relay-log=relay-bin", "--log-replica-updates=ON", "--gtid-mode=ON", "--enforce-gtid-consistency=ON"]
     ports:
       - "${DBMS2_STANDBY_PORT:-3319}:3306"
     volumes:
