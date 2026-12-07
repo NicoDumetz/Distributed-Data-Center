@@ -1,151 +1,68 @@
-import CircularProgressIcon from "@mui/icons-material/CachedOutlined";
-import type { ButtonHTMLAttributes, MouseEventHandler, ReactNode } from "react";
-import { useEffect, useMemo, useState } from "react";
+// ===========================================================================
+//
+// ████████╗███████╗██╗███╗   ██╗ ██████╗ ██╗  ██╗██╗   ██╗ █████╗
+// ╚══██╔══╝██╔════╝██║████╗  ██║██╔════╝ ██║  ██║██║   ██║██╔══██╗
+//    ██║   ███████╗██║██╔██╗ ██║██║  ███╗███████║██║   ██║███████║
+//    ██║   ╚════██║██║██║╚██╗██║██║   ██║██╔══██║██║   ██║██╔══██║
+//    ██║   ███████║██║██║ ╚████║╚██████╔╝██║  ██║╚██████╔╝██║  ██║
+//    ╚═╝   ╚══════╝╚═╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝
+//
+// File        : index.tsx
+// Project     : Distributed-Data-Center
+// Author      : Enzo Dubeaurepaire
+//
+// Created     : Sunday December 06 2026
+//
+// ===========================================================================
 
-import { cn } from "../../helpers/Cn";
-import { noop } from "../../helpers/Fn";
-import { isPromise } from "../../helpers/Promise";
+import { Loader2 } from "lucide-react";
+import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { forwardRef } from "react";
 
-type ButtonSize = "xs" | "sm" | "base" | "lg" | "xl";
-type ButtonVariant = "solid" | "outline" | "ghost";
-type ButtonColor = "primary" | "secondary" | "tertiary" | "quaternary" | "error";
-type IconPosition = "left" | "right" | "top" | "bottom";
+import { cn } from "~/helpers/Cn";
+
+type ButtonVariant = "primary" | "secondary" | "danger" | "ghost" | "subtle";
+type ButtonSize = "sm" | "md";
+
+const variantClasses: Record<ButtonVariant, string> = {
+  primary: "border-brand-600 bg-brand-600 text-white shadow-sm hover:bg-brand-700 hover:border-brand-700",
+  secondary: "border-slate-300 bg-white text-slate-700 shadow-sm hover:bg-slate-50 hover:text-slate-900",
+  danger: "border-rose-600 bg-rose-600 text-white shadow-sm hover:bg-rose-700 hover:border-rose-700",
+  ghost: "border-transparent bg-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900",
+  subtle: "border-transparent bg-brand-50 text-brand-700 hover:bg-brand-100",
+};
 
 const sizeClasses: Record<ButtonSize, string> = {
-  xs: "text-xs px-2.5 py-1.5",
-  sm: "text-sm px-3 py-2",
-  base: "text-base px-4 py-2.5",
-  lg: "text-lg px-5 py-3",
-  xl: "text-xl px-6 py-3.5",
+  sm: "h-8 gap-1.5 px-2.5 text-xs",
+  md: "h-9 gap-2 px-3.5 text-sm",
 };
 
-const solidClasses: Record<ButtonColor, string> = {
-  primary: "border-primary bg-primary text-white hover:bg-primary-600",
-  secondary: "border-secondary bg-secondary text-dark hover:bg-secondary-500",
-  tertiary: "border-tertiary bg-tertiary text-white hover:bg-tertiary-500",
-  quaternary: "border-quaternary bg-quaternary text-white hover:bg-quaternary-500",
-  error: "border-error bg-error text-white hover:brightness-95",
-};
-
-const outlineClasses: Record<ButtonColor, string> = {
-  primary: "border-primary text-primary hover:bg-primary-100",
-  secondary: "border-secondary text-secondary hover:bg-secondary-100",
-  tertiary: "border-tertiary text-tertiary hover:bg-tertiary-100",
-  quaternary: "border-quaternary text-quaternary hover:bg-quaternary-100",
-  error: "border-error text-error hover:bg-red-50",
-};
-
-const ghostClasses: Record<ButtonColor, string> = {
-  primary: "border-transparent text-primary hover:bg-primary-100",
-  secondary: "border-transparent text-secondary hover:bg-secondary-100",
-  tertiary: "border-transparent text-tertiary hover:bg-tertiary-100",
-  quaternary: "border-transparent text-quaternary hover:bg-quaternary-100",
-  error: "border-transparent text-error hover:bg-red-50",
-};
-
-export interface ButtonProps
-  extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, "children" | "color"> {
-  label?: string;
-  icon?: ReactNode;
-  iconPosition?: IconPosition;
-  color?: ButtonColor;
-  size?: ButtonSize;
+export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
+  size?: ButtonSize;
+  icon?: ReactNode;
   loading?: boolean;
 }
 
-export function Button({
-  className,
-  color = "primary",
-  disabled = false,
-  icon,
-  iconPosition = "left",
-  label,
-  loading = false,
-  onClick,
-  size = "base",
-  type = "button",
-  variant = "solid",
-  ...props
-}: ButtonProps) {
-  const [isLoading, setIsLoading] = useState(loading);
-
-  useEffect(() => {
-    setIsLoading(loading);
-  }, [loading]);
-
-  const handleClick: MouseEventHandler<HTMLButtonElement> = async (event) => {
-    if (disabled || isLoading || !onClick) {
-      noop();
-      return;
-    }
-
-    const result = onClick(event);
-    if (!isPromise(result)) {
-      return;
-    }
-
-    setIsLoading(true);
-    try {
-      await result;
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const toneClasses =
-    variant === "outline"
-      ? outlineClasses[color]
-      : variant === "ghost"
-        ? ghostClasses[color]
-        : solidClasses[color];
-
-  const isVertical = iconPosition === "top" || iconPosition === "bottom";
-  const iconFirst = iconPosition === "left" || iconPosition === "top";
-
-  const content = (
-    <>
-      {icon && iconFirst ? <span className={cn(isLoading && "invisible")}>{icon}</span> : null}
-      {label ? <span className={cn(isLoading && "invisible")}>{label}</span> : null}
-      {icon && !iconFirst ? <span className={cn(isLoading && "invisible")}>{icon}</span> : null}
-    </>
-  );
-
-  return useMemo(
-    () => (
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
+  { children, className, disabled, icon, loading = false, size = "md", type = "button", variant = "primary", ...props },
+  ref,
+) {
+  return (
     <button
       {...props}
+      ref={ref}
+      type={type}
+      disabled={disabled || loading}
       className={cn(
-        "relative inline-flex select-none items-center justify-center gap-2 rounded-md border font-medium transition focus:outline-none focus:ring-2 focus:ring-primary-200 focus:ring-offset-2",
+        "inline-flex shrink-0 select-none items-center justify-center whitespace-nowrap rounded-lg border font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 focus-visible:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50",
+        variantClasses[variant],
         sizeClasses[size],
-        toneClasses,
-        isVertical ? "flex-col" : "flex-row",
-        !label && icon ? "px-3" : undefined,
-        (disabled || isLoading) && "cursor-not-allowed opacity-60",
         className,
       )}
-      disabled={disabled || isLoading}
-      onClick={handleClick}
-      type={type}
     >
-      {isLoading ? (
-        <CircularProgressIcon className="absolute animate-spin" fontSize="small" />
-      ) : null}
-      {content}
+      {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : icon}
+      {children}
     </button>
-    ),
-    [
-      className,
-      content,
-      disabled,
-      icon,
-      isLoading,
-      isVertical,
-      label,
-      props,
-      size,
-      toneClasses,
-      type,
-    ],
   );
-}
+});
