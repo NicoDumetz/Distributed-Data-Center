@@ -171,12 +171,6 @@ services:
     depends_on:
       dbms1:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "mysql -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" -Nse \"SELECT @@global.super_read_only = 1 AND @@global.read_only = 1 AND EXISTS (SELECT 1 FROM performance_schema.replication_connection_status WHERE SERVICE_STATE = 'ON') AND EXISTS (SELECT 1 FROM performance_schema.replication_applier_status_by_coordinator WHERE SERVICE_STATE = 'ON')\" | grep -qx 1"]
-      interval: 5s
-      timeout: 5s
-      retries: 30
-      start_period: 30s
 
   dbms2-standby:
     image: mysql:8.4
@@ -197,12 +191,6 @@ services:
     depends_on:
       dbms2:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "mysql -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" -Nse \"SELECT @@global.super_read_only = 1 AND @@global.read_only = 1 AND EXISTS (SELECT 1 FROM performance_schema.replication_connection_status WHERE SERVICE_STATE = 'ON') AND EXISTS (SELECT 1 FROM performance_schema.replication_applier_status_by_coordinator WHERE SERVICE_STATE = 'ON')\" | grep -qx 1"]
-      interval: 5s
-      timeout: 5s
-      retries: 30
-      start_period: 30s
 
   dbms3:
     image: mysql:8.4
