@@ -42,14 +42,18 @@ def testFreshStandbyComposeVolumeInitializesAndStartsReadOnlyReplica():
     environment = {**os.environ, "MYSQL_DATABASE": "standby_fixture", "DBMS1_ROOT_PASSWORD": password, "DBMS1_STANDBY_ROOT_PASSWORD": secrets.token_urlsafe(24), "MYSQL_REPLICATION_PASSWORD": secrets.token_urlsafe(24), "DBMS1_PORT": str(freePort()), "DBMS1_STANDBY_PORT": str(freePort())}
     command = ["docker", "compose", "--project-name", project, "--env-file", "/dev/null", "--profile", "dbms-standby", "-f", str(COMPOSE)]
     try:
-        subprocess.run([*command, "up", "-d", "--wait", "dbms1", "dbms1-standby"], check=True, env=environment, timeout=240, capture_output=True, text=True)
+        startup = subprocess.run([*command, "up", "-d", "--wait", "dbms1", "dbms1-standby"], check=False, env=environment, timeout=240, capture_output=True, text=True)
+        if startup.returncode:
+            logs = subprocess.run([*command, "logs", "--no-color", "dbms1", "dbms1-standby"], check=False, env=environment, timeout=30, capture_output=True, text=True)
+            pytest.fail(f"Fresh standby Compose startup failed: {startup.stderr}\nContainer logs:\n{logs.stdout}\n{logs.stderr}")
         query = "MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot -Nse 'SELECT @@global.super_read_only, @@global.read_only' && MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -uroot -e 'SHOW REPLICA STATUS\\G' | grep -q 'Source_Host: dbms1'"
         for _ in range(90):
             result = subprocess.run([*command, "exec", "-T", "dbms1-standby", "sh", "-c", query], check=False, env=environment, capture_output=True, text=True, timeout=10)
             if result.returncode == 0 and result.stdout.strip() == "1\t1":
                 return
             time.sleep(2)
-        pytest.fail(f"Fresh standby did not become read-only and connected: {result.stderr}")
+        logs = subprocess.run([*command, "logs", "--no-color", "dbms1", "dbms1-standby"], check=False, env=environment, capture_output=True, text=True, timeout=30)
+        pytest.fail(f"Fresh standby did not become read-only and connected. Query stdout={result.stdout!r}, stderr={result.stderr!r}. Container logs:\n{logs.stdout}\n{logs.stderr}")
     finally:
         subprocess.run([*command, "down", "--volumes", "--remove-orphans"], check=False, env=environment, timeout=90, capture_output=True, text=True)
 
