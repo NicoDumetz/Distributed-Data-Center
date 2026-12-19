@@ -23,4 +23,4 @@ MYSQL_PWD="$MYSQL_SOURCE_ROOT_PASSWORD" mysqldump --single-transaction --set-gti
 escaped_password="${MYSQL_REPLICATION_PASSWORD//\'/\'\'}"
 mysql --protocol=socket -uroot -p"$MYSQL_ROOT_PASSWORD" -e "CHANGE REPLICATION SOURCE TO SOURCE_HOST='$MYSQL_SOURCE_HOST', SOURCE_PORT=3306, SOURCE_USER='$MYSQL_REPLICATION_USER', SOURCE_PASSWORD='$escaped_password', SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1"
 mysql --protocol=socket -uroot -p"$MYSQL_ROOT_PASSWORD" -e "START REPLICA"
-mysql --protocol=socket -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SET GLOBAL read_only = ON; SET GLOBAL super_read_only = ON"
+mysql --protocol=socket -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SET PERSIST read_only = ON; SET PERSIST super_read_only = ON"

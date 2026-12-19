@@ -63,5 +63,5 @@ def testStandbyComposeDefersReadOnlyAndEnablesPublicKeyAuthentication():
     assert "--read-only=ON" not in compose and "--super-read-only=ON" not in compose
     script = (ROOT / "infra" / "mysql" / "configure_replica.sh").read_text(encoding="utf-8")
     assert "GET_SOURCE_PUBLIC_KEY=1" in script
-    assert script.index("START REPLICA") < script.index("SET GLOBAL super_read_only = ON")
+    assert script.index("START REPLICA") < script.index("SET PERSIST super_read_only = ON")
     assert os.access(ROOT / "infra" / "mysql" / "configure_replica.sh", os.X_OK)
