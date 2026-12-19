@@ -31,7 +31,9 @@ def hashAuditTarget(value: str) -> str:
 
 
 def auditOperation(method: str, route: str) -> tuple[str, str] | None:
-    if route.startswith("/admin/databases/"):
+    if route.startswith(("/admin/databases/", "/admin/monitoring/databases/")):
+        if route.endswith("/replicate") and method == "POST":
+            return "dbms.replicate", "dbms"
         if route.endswith("/standby/promote") and method == "POST":
             return "dbms.standby.promote", "dbms"
         return ("dbms.expand" if route.endswith("/expand") else "dbms.retire", "dbms") if method == "POST" else None

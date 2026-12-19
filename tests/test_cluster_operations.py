@@ -62,3 +62,18 @@ def testDockerManagerMapsRefusalAndTransportFailures(monkeypatch):
     monkeypatch.setattr(docker_manager, "urlopen", lambda *_args, **_kwargs: (_ for _ in ()).throw(URLError("offline")))
     with pytest.raises(ServiceUnavailable, match="unavailable"):
         docker_manager.callManager("/internal/test")
+
+
+def testTopologyUsesOnlyNameNodeData(monkeypatch):
+    from backend.api.routes import admin
+
+    monkeypatch.setattr(admin.storage, "listDataNodes", lambda: {"datanode1:9866": {"available": True, "numBlocks": 7}})
+    monkeypatch.setattr(admin.storage, "nameNodeMetrics", lambda: {"under_replicated_blocks": 2})
+    monkeypatch.setattr(admin.storage, "dataNodeMetrics", lambda _: pytest.fail("Unexpected DataNode JMX query"))
+    monkeypatch.setattr(admin.docker_manager, "listContainers", lambda: pytest.fail("Unexpected Docker stats query"))
+    monkeypatch.setattr(admin, "loadSettings", lambda: SimpleNamespace(hdfs_replication_factor=2))
+    topology = admin.listDataNodesRoute(details=False)
+    assert topology.nodes[0].block_count == 7
+    assert topology.nodes[0].state == "In Service"
+    assert topology.under_replicated_blocks == 2
+    assert topology.replication_factor == 2

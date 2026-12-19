@@ -92,7 +92,7 @@ def updateOperation(operation_id: str, **changes) -> None:
 
 
 def currentNodes() -> tuple[dict[str, dict], dict[str, dict]]:
-    _, nodes = storage.readDataNodeSnapshot()
+    _, nodes = storage.readDataNodeSnapshot(include_metrics=False)
     hadoop = {str(item["name"]).split(":", 1)[0]: item for item in nodes}
     manager = docker_manager.listManagedNodes().get("nodes", {})
     return hadoop, manager

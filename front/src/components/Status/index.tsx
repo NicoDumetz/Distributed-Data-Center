@@ -57,6 +57,7 @@ const operationTones: Record<ClusterOperationStatus, BadgeTone> = {
   running: "blue",
   completed: "green",
   refused: "amber",
+  unavailable: "amber",
   failed: "red",
 };
 

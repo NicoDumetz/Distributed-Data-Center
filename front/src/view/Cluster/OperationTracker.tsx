@@ -17,17 +17,18 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Loader2, ServerCog, XCircle } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 
 import { Cluster } from "~/api";
 import { Card, CardHeader } from "~/components/Card";
 import { OperationStatusBadge } from "~/components/Status";
 import { OPERATION_POLL_INTERVAL } from "~/constants/app";
 import { queryKeys } from "~/constants/queryKeys";
+import { errorStatus } from "~/helpers/Errors";
 import { formatTime, humanize } from "~/helpers/Format";
 import type { ClusterOperation } from "~/types/api";
 
-const TERMINAL_STATUSES = ["completed", "refused", "failed"];
+const TERMINAL_STATUSES = ["completed", "refused", "failed", "unavailable"];
 
 export function isTerminal(operation: ClusterOperation): boolean {
   return TERMINAL_STATUSES.includes(operation.status);
@@ -43,9 +44,16 @@ function OperationRow({ initial, onUpdate }: OperationRowProps) {
     queryKey: queryKeys.operation(initial.operation_id),
     queryFn: () => Cluster.operation(initial.operation_id),
     initialData: initial,
-    refetchInterval: (state) => (state.state.data && isTerminal(state.state.data) ? false : OPERATION_POLL_INTERVAL),
+    refetchInterval: ({ state }) =>
+      (state.data && isTerminal(state.data)) || errorStatus(state.error) === 404 ? false : OPERATION_POLL_INTERVAL,
   });
-  const operation = query.data;
+  const operation = useMemo<ClusterOperation>(() => {
+    if (!query.error || isTerminal(query.data)) return query.data;
+    if (errorStatus(query.error) === 404) {
+      return { ...query.data, status: "unavailable", progress: "Operation no longer tracked", error: "Check the current DataNode state to verify the result." };
+    }
+    return { ...query.data, progress: "Status unavailable. Retrying…" };
+  }, [query.data, query.error]);
 
   useEffect(() => {
     onUpdate(operation);
@@ -53,7 +61,7 @@ function OperationRow({ initial, onUpdate }: OperationRowProps) {
 
   const icon = operation.status === "completed" ? (
     <CheckCircle2 className="h-5 w-5 text-emerald-500" />
-  ) : operation.status === "failed" || operation.status === "refused" ? (
+  ) : isTerminal(operation) ? (
     <XCircle className="h-5 w-5 text-rose-500" />
   ) : (
     <Loader2 className="h-5 w-5 animate-spin text-brand-600" />

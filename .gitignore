@@ -19,7 +19,8 @@ htmlcov/
 build/
 dist/
 AGENTS.md
-
+Cluster operation refused
+Remaining DataNodes cannot currently satisfy the replication factor
 # Node / React / TypeScript
 node_modules/
 dist/

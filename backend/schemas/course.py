@@ -47,12 +47,12 @@ class CourseUserResponse(CourseUserInput):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
 
-class ArticleInput(BaseModel):
+class ArticleCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True, from_attributes=True)
 
     id: str | None = Field(default=None, max_length=160, description="Source row ID; optional for API-created records")
     timestamp: str | None = Field(default=None, pattern=COURSE_TIMESTAMP_PATTERN)
-    aid: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", examples=["1"])
+    aid: str | None = Field(default=None, description="Omit to assign the next numeric article ID", min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", examples=["1"])
     title: str = Field(min_length=1, max_length=512)
     category: Literal["science", "technology"]
     abstract: str | None = None
@@ -62,6 +62,10 @@ class ArticleInput(BaseModel):
     text: str | None = Field(default=None, description="Generator text filename stored under the article's HDFS directory")
     image: list[str] | None = Field(default=None, description="Image filenames from the generator's comma-separated field")
     video: str | None = None
+
+
+class ArticleInput(ArticleCreate):
+    aid: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", examples=["1"])
 
 
 class ArticleResponse(ArticleInput):

@@ -199,7 +199,7 @@ services:
       MYSQL_ROOT_PASSWORD: ${DBMS3_ROOT_PASSWORD:-local_dbms3_password}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-distributed_data_center}
     ports:
-      - "${DBMS3_PORT:-3309}:3306"
+      - "127.0.0.1:${DBMS3_PORT:-3309}:3306"
     volumes:
       - dbms3_data:/var/lib/mysql
     healthcheck:

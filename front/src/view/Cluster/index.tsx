@@ -35,6 +35,7 @@ import { CLUSTER_REFRESH_INTERVAL } from "~/constants/app";
 import { queryKeys } from "~/constants/queryKeys";
 import { useAuth } from "~/contexts/Auth";
 import { useToast } from "~/contexts/Toast";
+import { decommissionBlocker } from "~/view/Cluster/decommission";
 import { errorMessage } from "~/helpers/Errors";
 import { formatBytes, formatNumber, formatPercent, formatTime, humanize, ratio } from "~/helpers/Format";
 import type { ClusterOperation, DataNode, InfrastructureService, ObservationValue } from "~/types/api";
@@ -181,6 +182,7 @@ export default function Cluster() {
   const deadNodes = numberDetail(nnDetails.dead_datanodes);
   const nodes = dataNodes.data?.nodes ?? [];
   const infraServices = overview.data?.services.filter((service) => service.role !== "HDFS DataNode") ?? [];
+  const blocker = decommissionBlocker(dataNodes.data);
   const replication = dataNodes.data?.replication_factor ?? null;
   const missingBlocks = dataNodes.data?.missing_blocks ?? numberDetail(nnDetails.missing_blocks);
   const underReplicated = dataNodes.data?.under_replicated_blocks ?? numberDetail(nnDetails.under_replicated_blocks);
@@ -301,6 +303,9 @@ export default function Cluster() {
         </div>
         {dataNodes.data ? <span className="text-xs text-slate-500">NameNode view at {formatTime(dataNodes.data.refreshed_at)}</span> : null}
       </div>
+      {isAdmin && blocker && !dataNodes.isError && (
+        <p role="status" className="mb-3 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900">{blocker}</p>
+      )}
       {dataNodes.isError ? (
         <Card className="mb-6">
           <ErrorState error={dataNodes.error} onRetry={() => void dataNodes.refetch()} />
@@ -312,7 +317,7 @@ export default function Cluster() {
               key={node.name}
               node={node}
               isAdmin={isAdmin}
-              busy={busy}
+              busy={busy || (!!blocker && !!node.available && node.state === "In Service")}
               onDecommission={() => setPending({ kind: "decommission", node })}
               onRecommission={() => setPending({ kind: "recommission", node })}
             />
@@ -330,7 +335,15 @@ export default function Cluster() {
         tone={pending?.kind === "decommission" ? "danger" : "primary"}
         loading={start.isPending}
         onClose={() => setPending(null)}
-        onConfirm={() => pending && start.mutate(pending)}
+        onConfirm={() => {
+          if (!pending) return;
+          if (pending.kind === "decommission" && blocker) {
+            setPending(null);
+            toast.info("Decommission unavailable", blocker);
+            return;
+          }
+          start.mutate(pending);
+        }}
         title={pending?.kind === "add" ? "Add a DataNode" : pending?.kind === "decommission" ? `Decommission ${nodeId(pending.node)}` : pending ? `Recommission ${nodeId(pending.node)}` : ""}
         confirmLabel={pending?.kind === "add" ? "Add DataNode" : pending?.kind === "decommission" ? "Decommission" : "Recommission"}
         message={

@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from backend.api.dependencies import getCurrentUser, requireRoles
 from backend.core.errors import DuplicateResource, InvalidRequest, ResourceNotFound, ServiceUnavailable
 from backend.schemas.common import Page
-from backend.schemas.course import ArticleInput, ArticleResponse, CourseUserInput, CourseUserResponse, JoinedReadResponse, ReadInput, ReadResponse
+from backend.schemas.course import ArticleCreate, ArticleInput, ArticleResponse, CourseUserInput, CourseUserResponse, JoinedReadResponse, ReadInput, ReadResponse
 from backend.services import course_catalog
 from backend.storage import storage
 
@@ -73,9 +73,9 @@ def getArticleRoute(aid: str) -> ArticleResponse:
 
 
 @router.post("/articles", response_model=ArticleResponse, status_code=status.HTTP_201_CREATED, summary="Insert an article; Science is replicated to both DBMS")
-def createArticleRoute(payload: ArticleInput, actor=writeRoles) -> ArticleResponse:
+def createArticleRoute(payload: ArticleCreate, actor=writeRoles) -> ArticleResponse:
     try:
-        return course_catalog.writeArticle(payload)
+        return course_catalog.createArticle(payload)
     except IntegrityError as error:
         raise DuplicateResource("aid already exists") from error
 

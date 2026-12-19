@@ -16,8 +16,27 @@
 // ===========================================================================
 
 import { UPLOAD_TIMEOUT } from "~/constants/app";
+import { emitActivity } from "~/helpers/Activity";
 import { http } from "~/helpers/Api";
-import type { BulkLoadStatus, DatabaseMonitoring, DbmsExpansion, DbmsRetirement, Fragment, HdfsMonitoring, ReconciliationReport, StandbyPromotion, StandbyStatus } from "~/types/api";
+import type { BulkLoadStatus, DatabaseMonitoring, Dbms3Action, Dbms3Status, DbmsExpansion, DbmsRetirement, Fragment, HdfsMonitoring, ReconciliationReport, StandbyPromotion, StandbyStatus } from "~/types/api";
+
+async function trackReplica<T extends DbmsExpansion | DbmsRetirement>(action: Dbms3Action, request: () => Promise<T>): Promise<T> {
+  const started = Date.now();
+  const label = { add: "Add DBMS3", replicate: "Replicate DBMS1 to DBMS3", check: "Verify DBMS3 before removal", remove: "Remove DBMS3" }[action];
+  const base = { kind: "dbms3" as const, action, requestId: `dbms3-${started}-${Math.random()}` };
+  emitActivity({ ...base, label, phase: "start", durationMs: 0 });
+  try {
+    const result = await request();
+    const summary = "counts" in result
+      ? `Science: ${result.counts.articles} · Be-Read: ${result.counts.be_read} · verified`
+      : result.dry_run ? "verified" : "data retained";
+    emitActivity({ ...base, label: `${label} · ${summary}`, phase: "done", durationMs: Date.now() - started });
+    return result;
+  } catch (error) {
+    emitActivity({ ...base, label: `${label} failed`, phase: "error", durationMs: Date.now() - started });
+    throw error;
+  }
+}
 
 export class Monitoring {
   static endpoint = "/admin/monitoring";
@@ -62,13 +81,29 @@ export class Monitoring {
     return data;
   }
 
-  static async expand(): Promise<DbmsExpansion> {
-    const { data } = await http.post<DbmsExpansion>(`${Monitoring.endpoint}/databases/expand`, undefined, { timeout: UPLOAD_TIMEOUT });
+  static async dbms3(): Promise<Dbms3Status> {
+    const { data } = await http.get<Dbms3Status>(`${Monitoring.endpoint}/databases/DBMS3`, { trackActivity: false });
     return data;
   }
 
-  static async retire(dbmsId: string, dryRun: boolean): Promise<DbmsRetirement> {
-    const { data } = await http.post<DbmsRetirement>(`${Monitoring.endpoint}/databases/${encodeURIComponent(dbmsId)}/retire`, { dry_run: dryRun }, { timeout: UPLOAD_TIMEOUT });
-    return data;
+  static expand(): Promise<DbmsExpansion> {
+    return trackReplica("add", async () => {
+      const { data } = await http.post<DbmsExpansion>(`${Monitoring.endpoint}/databases/expand`, undefined, { timeout: UPLOAD_TIMEOUT });
+      return data;
+    });
+  }
+
+  static replicate(): Promise<DbmsExpansion> {
+    return trackReplica("replicate", async () => {
+      const { data } = await http.post<DbmsExpansion>(`${Monitoring.endpoint}/databases/DBMS3/replicate`, undefined, { timeout: UPLOAD_TIMEOUT });
+      return data;
+    });
+  }
+
+  static retire(dbmsId: string, dryRun: boolean): Promise<DbmsRetirement> {
+    return trackReplica(dryRun ? "check" : "remove", async () => {
+      const { data } = await http.post<DbmsRetirement>(`${Monitoring.endpoint}/databases/${encodeURIComponent(dbmsId)}/retire`, { dry_run: dryRun }, { timeout: UPLOAD_TIMEOUT });
+      return data;
+    });
   }
 }

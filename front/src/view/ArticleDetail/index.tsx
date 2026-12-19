@@ -360,7 +360,7 @@ export default function ArticleDetail() {
         {viewer ? <img src={viewer.url} alt={viewer.filename} className="mx-auto max-h-[70vh] rounded-lg" /> : null}
       </Modal>
       <ArticleFormModal open={editing} article={item} onClose={() => setEditing(false)} />
-      <ReadFormModal open={recording} aid={item.aid} onClose={() => setRecording(false)} />
+      <ReadFormModal open={recording} article={{ id: item.aid, text: item.title }} onClose={() => setRecording(false)} />
     </>
   );
 }

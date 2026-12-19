@@ -30,15 +30,16 @@ router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(requir
 
 
 @router.get("/cluster/datanodes", response_model=DataNodeListResponse, summary="List registered HDFS DataNodes")
-def listDataNodesRoute() -> DataNodeListResponse:
-    refreshed_at, nodes = storage.readDataNodeSnapshot()
+def listDataNodesRoute(details: bool = True) -> DataNodeListResponse:
+    refreshed_at, nodes = storage.readDataNodeSnapshot(include_metrics=details)
     metrics = storage.nameNodeMetrics()
-    try:
-        containers = {item.get("service_id"): item for item in docker_manager.listContainers().get("containers", [])}
-    except Exception:
-        containers = {}
-    for node in nodes:
-        node["docker"] = containers.get(str(node["name"]).split(":", 1)[0])
+    if details:
+        try:
+            containers = {item.get("service_id"): item for item in docker_manager.listContainers().get("containers", [])}
+        except Exception:
+            containers = {}
+        for node in nodes:
+            node["docker"] = containers.get(str(node["name"]).split(":", 1)[0])
     return DataNodeListResponse(refreshed_at=refreshed_at, nodes=nodes, replication_factor=loadSettings().hdfs_replication_factor, missing_blocks=metrics.get("missing_blocks"), under_replicated_blocks=metrics.get("under_replicated_blocks"))
 
 

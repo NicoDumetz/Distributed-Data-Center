@@ -165,7 +165,7 @@ export default function UserDetail() {
       </Card>
 
       <UserFormModal open={editing} user={profile} onClose={() => setEditing(false)} />
-      <ReadFormModal open={recording} uid={profile.uid} onClose={() => setRecording(false)} />
+      <ReadFormModal open={recording} user={{ id: profile.uid, text: profile.name }} onClose={() => setRecording(false)} />
     </>
   );
 }

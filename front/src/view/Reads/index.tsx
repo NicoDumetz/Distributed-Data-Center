@@ -21,10 +21,10 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 
 import { Reads as ReadsApi, Users } from "~/api";
+import { CatalogSearch, type Lookup } from "~/components/CatalogSearch";
 import { Button } from "~/components/Button";
 import { Card } from "~/components/Card";
 import { EmptyState, ErrorState, LoadingState } from "~/components/Feedback";
-import { Field } from "~/components/Field";
 import { InteractionFlags } from "~/components/Interactions";
 import { DbmsBadge, PlacementBadges } from "~/components/Placement";
 import { PageHeader } from "~/components/PageHeader";
@@ -40,11 +40,11 @@ import type { Read, ReadQuery } from "~/types/api";
 import { ReadFormModal } from "./ReadFormModal";
 
 interface Filters {
-  uid: string;
-  aid: string;
+  user: Lookup;
+  article: Lookup;
 }
 
-const emptyFilters: Filters = { uid: "", aid: "" };
+const emptyFilters: Filters = { user: { text: "" }, article: { text: "" } };
 
 const columns: Column<Read>[] = [
   { key: "id", header: "Read", render: (read) => <span className="font-mono text-xs text-slate-500">{read.id}</span> },
@@ -77,10 +77,10 @@ export default function Reads() {
   const [filters, setFilters] = useState<Filters>(emptyFilters);
   const [offset, setOffset] = useState(0);
   const [recording, setRecording] = useState(false);
-  const query: ReadQuery = { uid: filters.uid.trim() || undefined, aid: filters.aid.trim() || undefined, offset, limit: PAGE_SIZE };
+  const query: ReadQuery = { uid: filters.user.id, aid: filters.article.id, offset, limit: PAGE_SIZE };
   const reads = useQuery({ queryKey: queryKeys.reads(query), queryFn: () => ReadsApi.list(query), placeholderData: keepPreviousData });
   const owner = useQuery({ queryKey: queryKeys.user(query.uid ?? ""), queryFn: () => Users.get(query.uid as string), enabled: Boolean(query.uid), retry: false });
-  const hasFilters = filters.uid !== "" || filters.aid !== "";
+  const hasFilters = Boolean(filters.user.id || filters.article.id);
   const routed = owner.data ? userFragment(owner.data.region) : null;
 
   const reset = () => {
@@ -110,12 +110,8 @@ export default function Reads() {
             setOffset(0);
           }}
         >
-          <Field label="User uid">
-            <input className="input" placeholder="42" value={draft.uid} onChange={(event) => setDraft({ ...draft, uid: event.target.value })} />
-          </Field>
-          <Field label="Article aid">
-            <input className="input" placeholder="7" value={draft.aid} onChange={(event) => setDraft({ ...draft, aid: event.target.value })} />
-          </Field>
+          <CatalogSearch kind="user" value={draft.user} onChange={(user) => setDraft({ ...draft, user })} />
+          <CatalogSearch kind="article" value={draft.article} onChange={(article) => setDraft({ ...draft, article })} />
           <div className="flex items-end gap-2">
             <Button type="submit" variant="secondary" icon={<Search className="h-4 w-4" />}>
               Search
@@ -128,7 +124,7 @@ export default function Reads() {
           <Route className="h-3.5 w-3.5 text-slate-400" />
           {routed ? (
             <>
-              User {owner.data?.uid} is in {owner.data?.region}, only
+              {owner.data?.name} is in {owner.data?.region}, only
               <DbmsBadge fragment={routed} />
               <span className="text-slate-400">is queried.</span>
             </>

@@ -68,6 +68,21 @@ class UserUidSequence(Base):
     last_numeric_uid: Mapped[int] = mapped_column(BigInteger().with_variant(mysql.BIGINT(unsigned=True), "mysql"), nullable=False)
 
 
+class ArticleAidSequence(Base):
+    __tablename__ = "article_aid_sequence"
+
+    id: Mapped[int] = mapped_column(mysql.TINYINT(unsigned=True), primary_key=True)
+    last_numeric_aid: Mapped[str | None] = mapped_column(String(128))
+
+
+class ArticleAidRegistry(Base):
+    __tablename__ = "article_aid_registry"
+
+    aid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    import_id: Mapped[str | None] = mapped_column(String(160))
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
 class MigrationOperation(Base):
     __tablename__ = "migration_operations"
     __table_args__ = (UniqueConstraint("active_slot", name="uq_migration_operations_active_slot"), {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"})

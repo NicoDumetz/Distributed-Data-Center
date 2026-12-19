@@ -26,7 +26,7 @@ from backend.api.dependencies import requireRoles
 from backend.core.errors import InvalidRequest
 from backend.schemas.operations import DbmsRetireRequest, OrphanRepairRequest, StandbyPromoteRequest
 from backend.services.database_monitor import collectDatabaseMonitoring
-from backend.services.dbms_admin import expandConfiguredDbms, listRegisteredDbms, retireConfiguredDbms
+from backend.services.dbms_admin import expandConfiguredDbms, listRegisteredDbms, dbms3Status, retireConfiguredDbms
 from backend.services.standby import promoteStandby, replicaStatus
 from backend.services.reconciliation import deleteConfirmedOrphan, inspectReconciliation
 from backend.db.repositories.bulk_loads import latestLoadStatus, loadStatus, saveLoadState
@@ -59,6 +59,19 @@ def configuredLoadIdentity() -> tuple[Path, str, str]:
 def databaseMonitoringRoute() -> dict[str, object]:
     result = collectDatabaseMonitoring()
     result["registered_additional_dbms"] = listRegisteredDbms()
+    return result
+
+
+@router.get("/databases/DBMS3", summary="Read DBMS3 registration and live replica counts")
+def dbms3StatusRoute() -> dict[str, object]:
+    return dbms3Status()
+
+
+@router.post("/databases/DBMS3/replicate", summary="Refresh and verify the active Science replica")
+def replicateDatabaseRoute(request: Request) -> dict[str, object]:
+    request.state.audit_target_id = hashAuditTarget("DBMS3")
+    result = expandConfiguredDbms(refresh=True)
+    request.state.audit_details = {"operation": "dbms.replicate", "result": result["state"], "article_count": result["counts"]["articles"]}
     return result
 
 

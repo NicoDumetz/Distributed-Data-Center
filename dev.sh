@@ -10,6 +10,7 @@ MODE="${1:-all}"
 
 usage() {
     echo "Usage: ./dev.sh [all|db|hdfs|dbms3|standby|backend|front|manager|stop|reset|status]"
+    echo "       ./dev.sh dc2 [start|status|stop]  (default: start)"
 }
 
 compose() {
@@ -18,6 +19,74 @@ compose() {
         compose_command+=(--env-file "$ROOT_DIR/.env")
     fi
     "${compose_command[@]}" "$@"
+}
+
+compose_dc2() {
+    local -a command=(docker compose --project-name dc2 -f "$ROOT_DIR/infra/compose.dc2.yaml")
+    if [[ -f "$ROOT_DIR/.env" ]]; then
+        command+=(--env-file "$ROOT_DIR/.env")
+    fi
+    "${command[@]}" "$@"
+}
+
+manage_dc2() {
+    case "${1:-start}" in
+        status) compose_dc2 ps --all; return ;;
+        stop) compose_dc2 down; return ;;
+        start) ;;
+        *) usage >&2; return 2 ;;
+    esac
+
+    echo "[1/3] Démarrage des cinq services de DC2..."
+    if ! compose_dc2 up -d --wait --wait-timeout 180; then
+        echo "DC2 NON PRÊT — échec du démarrage. Vérifie ./dev.sh dc2 status" >&2
+        return 1
+    fi
+
+    echo "[2/3] Vérification des connexions MySQL..."
+    local db address
+    for db in dbms1 dbms2; do
+        if ! compose_dc2 exec -T "$db" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --connect-timeout=5 -h 127.0.0.1 -uroot "$MYSQL_DATABASE" -e "SELECT 1" >/dev/null'; then
+            echo "DC2 NON PRÊT — connexion MySQL impossible sur $db. Vérifie la base et les identifiants DC2 dans .env." >&2
+            return 1
+        fi
+        echo "  [OK] $db répond aux requêtes SQL"
+    done
+
+    # Compose sees running DataNodes before HDFS registers them.
+    echo "[3/3] Vérification du NameNode et des deux DataNodes..."
+    address="$(compose_dc2 port namenode 9870)"
+    python3 -u - "$address" <<'PY'
+import json
+import sys
+import time
+from urllib.request import urlopen
+
+base = "http://" + sys.argv[1]
+deadline = time.monotonic() + 120
+previous = None
+while time.monotonic() < deadline:
+    try:
+        with urlopen(base + "/jmx?qry=Hadoop%3Aservice%3DNameNode%2Cname%3DNameNodeInfo", timeout=3) as response:
+            info = json.load(response)["beans"][0]
+        nodes = json.loads(info["LiveNodes"])
+        active = sum(node.get("adminState") == "In Service" for node in nodes.values())
+        safe_mode = info["Safemode"].strip().lower() not in ("", "off", "safe mode is off")
+        if active == 2 and not safe_mode:
+            print(f"  [OK] NameNode accessible sur {base}")
+            print("\nDC2 PRÊT — 2/2 MySQL · 2/2 DataNodes en service · HDFS hors mode sécurisé")
+            print("DC2 reste actif en arrière-plan. Aucune migration lancée.")
+            break
+        message = f"{active}/2 DataNodes en service" + (" · HDFS en mode sécurisé" if safe_mode else "")
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        message = "En attente des informations du NameNode"
+    if message != previous:
+        print(f"  {message}...")
+        previous = message
+    time.sleep(1)
+else:
+    sys.exit("DC2 NON PRÊT — HDFS indisponible après 120 s. Vérifie ./dev.sh dc2 status")
+PY
 }
 
 compose_manager() {
@@ -217,6 +286,10 @@ start_all() {
     trap 'exit 130' INT TERM
 
     compose up -d
+    # Keep the local replica ready for registration from Live Architecture.
+    if grep -Eq '^DBMS3_HOST=(localhost|127[.]0[.]0[.]1)$' "$ROOT_DIR/.env" && grep -Eq '^DBMS3_ROOT_PASSWORD=.+' "$ROOT_DIR/.env"; then
+        compose_manager up -d dbms3 || echo "DBMS3 unavailable. Start it later with ./dev.sh dbms3." >&2
+    fi
     start_manager
 
     if [[ ! -x "$VENV_DIR/bin/python" ]]; then
@@ -243,6 +316,7 @@ start_all() {
 cd "$ROOT_DIR"
 case "$MODE" in
     all) start_all ;;
+    dc2) manage_dc2 "${2:-start}" ;;
     db) start_db ;;
     hdfs) start_hdfs ;;
     dbms3) startExpansionDbms ;;

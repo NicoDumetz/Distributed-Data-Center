@@ -186,14 +186,14 @@ class WebHdfsStorage:
         info = self._jmxBean("Hadoop:service=NameNode,name=NameNodeInfo")
         return info.get("ClusterId"), info.get("BlockPoolId")
 
-    def readDataNodeSnapshot(self) -> tuple[datetime, list[dict[str, object]]]:
+    def readDataNodeSnapshot(self, *, include_metrics: bool = True) -> tuple[datetime, list[dict[str, object]]]:
         timestamp = datetime.now(timezone.utc)
         live_nodes = self.listDataNodes()
         nodes = []
         for name, node in sorted(live_nodes.items()):
             state = str(node.get("adminState", "In Service" if node.get("available") else "Dead"))
             address = str(node.get("xferaddr", node.get("infoAddr", name)))
-            metrics = self.dataNodeMetrics(name) if node.get("available") else {"status": "unavailable", "observed_at": None}
+            metrics = self.dataNodeMetrics(name) if include_metrics and node.get("available") else {"status": "unavailable", "observed_at": None}
             nodes.append({"name": name, "address": address, "state": state, "available": bool(node.get("available")), "block_count": self._optionalInt(node.get("numBlocks")), "last_heartbeat_seconds": self._optionalInt(node.get("lastContact")), "last_block_report": str(node.get("lastBlockReport")) if node.get("lastBlockReport") is not None else None, "hadoop_metrics": metrics, "hadoop_metrics_status": metrics["status"]})
         return timestamp, nodes
 

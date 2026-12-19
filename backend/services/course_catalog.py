@@ -25,12 +25,14 @@ from sqlalchemy.exc import IntegrityError
 from backend.core.errors import DuplicateResource, InvalidRequest, ResourceNotFound, ServiceUnavailable
 from backend.db.connection import openSession
 from backend.db.course_models import Article, BeRead, PopularRank, Read, User, currentCourseTimestamp
+from backend.db.repositories.article_aids import releaseUnusedArticleAid, reserveArticleAid
 from backend.db.repositories.course import findArticle, findRead, findUser, listArticles, listReads, listUsers
 from backend.db.repositories.user_uids import releaseUserUid, reserveUserUid
 from backend.db.sharding import DatabaseFragment, articleFragments, beReadFragments, popularRankFragment, readFragment, selectUserFragment
 from backend.db.upserts import updateOnDuplicate
 from backend.schemas.common import Page
-from backend.schemas.course import ArticleInput, ArticleResponse, CourseUserInput, CourseUserResponse, JoinedReadResponse, PopularRankResponse, ReadInput, ReadResponse
+from backend.schemas.course import ArticleCreate, ArticleInput, ArticleResponse, CourseUserInput, CourseUserResponse, JoinedReadResponse, PopularRankResponse, ReadInput, ReadResponse
+from backend.services.dbms_admin import syncActiveReplica
 from backend.services.pagination import createPage, validatePage
 
 logger = logging.getLogger(__name__)
@@ -117,6 +119,16 @@ def getArticle(aid: str) -> Article:
     raise ResourceNotFound("Article not found")
 
 
+def createArticle(payload: ArticleCreate) -> ArticleResponse:
+    aid = reserveArticleAid(payload.aid, payload.category)
+    try:
+        article = ArticleInput.model_validate({**payload.model_dump(), "aid": aid})
+        return writeArticle(article)
+    except Exception:
+        releaseUnusedArticleAid(aid)
+        raise
+
+
 def articleValues(payload: ArticleInput) -> dict[str, object]:
     return payload.model_dump(exclude={"id", "timestamp"})
 
@@ -125,6 +137,7 @@ def writeArticle(payload: ArticleInput, update: bool = False) -> ArticleResponse
     fragments = articleFragments(payload.category)
     values = articleValues(payload)
     if not update:
+        values["timestamp"] = payload.timestamp or currentCourseTimestamp()
         try:
             getArticle(payload.aid)
         except ResourceNotFound:
@@ -153,7 +166,7 @@ def writeArticle(payload: ArticleInput, update: bool = False) -> ArticleResponse
                     for key, value in values.items():
                         setattr(current, key, value)
                 else:
-                    session.add(Article(id=payload.id or f"article:{payload.aid}", timestamp=payload.timestamp or currentCourseTimestamp(), **values))
+                    session.add(Article(id=payload.id or f"article:{payload.aid}", **values))
                 session.flush()
             updated.append(fragment)
     except Exception as error:
@@ -162,6 +175,8 @@ def writeArticle(payload: ArticleInput, update: bool = False) -> ArticleResponse
             raise
         logger.exception("Distributed article write failed for aid %s", payload.aid)
         raise ServiceUnavailable("Article write was partial; retry after checking copy consistency") from error
+    if payload.category == "science":
+        syncActiveReplica(payload.aid)
     return toArticleResponse(getArticle(payload.aid))
 
 
@@ -280,6 +295,8 @@ def rebuildBeRead() -> dict[str, int]:
                 statement = insert(BeRead).values(rows[start:start + 250])
                 statement = updateOnDuplicate(statement, BeRead, [key for key in rows[start] if key != "id"])
                 session.execute(statement)
+    if copies:
+        syncActiveReplica()
     return {"articles": written, "science_copies_written": copies}
 
 

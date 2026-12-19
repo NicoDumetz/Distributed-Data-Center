@@ -22,6 +22,7 @@ import { Link } from "react-router-dom";
 
 import { Derived } from "~/api";
 import { Badge } from "~/components/Badge";
+import { CatalogSearch, type Lookup } from "~/components/CatalogSearch";
 import { Button } from "~/components/Button";
 import { Card, CardBody, CardHeader } from "~/components/Card";
 import { ContentSummary } from "~/components/ContentSummary";
@@ -127,7 +128,7 @@ export default function Popularity() {
   const queryClient = useQueryClient();
   const [granularity, setGranularity] = useState<Granularity>("daily");
   const [offset, setOffset] = useState(0);
-  const [aidDraft, setAidDraft] = useState("");
+  const [article, setArticle] = useState<Lookup>({ text: "" });
   const [aid, setAid] = useState("");
   const query = { aid: aid || undefined, offset, limit: PAGE_SIZE };
   const beRead = useQuery({ queryKey: queryKeys.beRead(query), queryFn: () => Derived.beRead(query), placeholderData: keepPreviousData, retry: false });
@@ -190,14 +191,14 @@ export default function Popularity() {
         <CardHeader title="Be-Read" description="One row per article: science rows exist on both DBMS, technology rows on DBMS2" icon={<BarChart3 className="h-4 w-4" />} actions={beRead.data ? <span className="text-xs tabular-nums text-slate-500">{formatNumber(beRead.data.total)} rows across fragments</span> : null} />
         <CardBody className="border-b border-slate-100 py-3">
           <form
-            className="flex items-end gap-2"
+            className="flex max-w-lg items-end gap-2"
             onSubmit={(event) => {
               event.preventDefault();
-              setAid(aidDraft.trim());
+              setAid(article.id ?? "");
               setOffset(0);
             }}
           >
-            <input className="input max-w-[14rem]" placeholder="Filter by aid" value={aidDraft} onChange={(event) => setAidDraft(event.target.value)} />
+            <CatalogSearch kind="article" value={article} onChange={setArticle} />
             <Button type="submit" variant="secondary" icon={<Search className="h-4 w-4" />}>
               Search
             </Button>
@@ -208,7 +209,7 @@ export default function Popularity() {
                 aria-label="Clear filter"
                 onClick={() => {
                   setAid("");
-                  setAidDraft("");
+                  setArticle({ text: "" });
                   setOffset(0);
                 }}
               />

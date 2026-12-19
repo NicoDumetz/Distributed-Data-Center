@@ -35,6 +35,8 @@ export interface Box {
 export const CONSOLE: Box = { x: 390, y: 16, width: 180, height: 48 };
 export const API: Box = { x: 360, y: 116, width: 240, height: 64 };
 export const NAMENODE: Box = { x: 690, y: 116, width: 200, height: 64 };
+export const DBMS3: Box = { x: 40, y: 78, width: 180, height: 110 };
+export const REPLICA_COLOR = "#0284c7";
 export const DATABASES: Record<Fragment, Box> = {
   dbms1: { x: 40, y: LOWER_Y, width: 180, height: 110 },
   dbms2: { x: 240, y: LOWER_Y, width: 180, height: 110 },
@@ -65,6 +67,8 @@ const apiBottom: Point = [centerX(API), API.y + API.height];
 const apiBus: Point = [centerX(API), BUS_Y];
 
 export const routes = {
+  apiToReplica: [[API.x, 148], [DBMS3.x + DBMS3.width, 148]] as Point[],
+  scienceCopy: [[centerX(DATABASES.dbms1), LOWER_Y], [centerX(DBMS3), DBMS3.y + DBMS3.height]] as Point[],
   consoleToApi: [[centerX(CONSOLE), CONSOLE.y + CONSOLE.height], [centerX(API), API.y]] as Point[],
   apiToConsole: [[centerX(API), API.y], [centerX(CONSOLE), CONSOLE.y + CONSOLE.height]] as Point[],
   apiToNameNode: [[API.x + API.width, API.y + API.height / 2], [NAMENODE.x, NAMENODE.y + NAMENODE.height / 2]] as Point[],

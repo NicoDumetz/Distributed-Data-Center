@@ -30,9 +30,11 @@ from backend.db.course_models import Article, Read, User
 from backend.db.sharding import DatabaseFragment, articleFragments, readFragment, selectUserFragment
 from backend.db.upserts import updateOnDuplicate
 from backend.db.repositories.hdfs_checksums import getHdfsChecksum, saveHdfsChecksum
+from backend.db.repositories.article_aids import registerImportedArticles
 from backend.db.repositories.user_uids import registerImportedUserUid, releaseUserUid
 from backend.db.repositories.bulk_loads import acquireLoadLock, loadStatus, releaseLoadLock, saveLoadState
 from backend.core.config import loadSettings
+from backend.services.dbms_admin import syncActiveReplica
 from backend.storage import storage
 
 logger = logging.getLogger(__name__)
@@ -133,6 +135,7 @@ def runGeneratedDataset(generator_dir: Path, batch_size: int, max_file_bytes: in
             checkpoint["stage"] = f"completed {name}"
             saveLoadState(load_id, manifest, checkpoint, "running")
         if name == "articles":
+            syncActiveReplica()
             uploadArticleContents(generator_dir, source, max_file_bytes, report, load_id, manifest, checkpoint)
     report["rows_read"] = dict(report["rows_read"])
     report["rows_written"] = dict(report["rows_written"])
@@ -230,6 +233,15 @@ def splitImageNames(value: str) -> list[str]:
 
 
 def flushGeneratorBatch(name: str, batch: list[dict[str, object]], model, report: dict[str, object]) -> None:
+    if name == "articles":
+        try:
+            registerImportedArticles(batch)
+        except Exception as error:
+            report["rows_failed"] += len(batch)
+            report["errors"].append({"table": name, "row_count": len(batch), "state": "RESERVATION_FAILED", "error": type(error).__name__})
+            logger.exception("Article ID reservation failed")
+            batch.clear()
+            return
     grouped: dict[DatabaseFragment, list[dict[str, object]]] = defaultdict(list)
     identical_copies: dict[tuple[object, ...], int] = defaultdict(int)
     target_counts: dict[tuple[object, ...], int] = defaultdict(int)

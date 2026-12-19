@@ -45,6 +45,7 @@ def upgrade() -> None:
         createPersistentOperations()
         createUserUidRegistry()
         createBulkLoadOperations()
+        createArticleAidRegistry()
 
 
 def createUsers() -> None:
@@ -104,8 +105,28 @@ def createBulkLoadOperations() -> None:
     op.create_table("bulk_load_operations", sa.Column("load_id", sa.String(64), nullable=False), sa.Column("source_manifest", sa.String(64), nullable=False), sa.Column("status", sa.String(16), nullable=False), sa.Column("checkpoint", mysql.JSON(), nullable=False), sa.Column("report", mysql.JSON()), sa.Column("error_type", sa.String(128)), sa.Column("started_at", mysql.DATETIME(fsp=6), server_default=sa.text("CURRENT_TIMESTAMP(6)"), nullable=False), sa.Column("updated_at", mysql.DATETIME(fsp=6), server_default=sa.text("CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"), nullable=False), sa.PrimaryKeyConstraint("load_id"), **TABLE_OPTIONS)
 
 
+def createArticleAidRegistry() -> None:
+    sequence = op.create_table(
+        "article_aid_sequence",
+        sa.Column("id", mysql.TINYINT(unsigned=True), primary_key=True),
+        sa.Column("last_numeric_aid", sa.String(128), nullable=True),
+        **TABLE_OPTIONS,
+    )
+    # The first reservation reads both fragments, including existing technology articles.
+    op.bulk_insert(sequence, [{"id": 1, "last_numeric_aid": None}])
+    op.create_table(
+        "article_aid_registry",
+        sa.Column("aid", sa.String(128), primary_key=True),
+        sa.Column("import_id", sa.String(160), nullable=True),
+        sa.Column("category", sa.String(32), nullable=False),
+        **TABLE_OPTIONS,
+    )
+
+
 def downgrade() -> None:
     if isGlobalDbms():
+        op.drop_table("article_aid_registry")
+        op.drop_table("article_aid_sequence")
         op.drop_table("bulk_load_operations")
         op.drop_table("user_uid_sequence")
         op.drop_table("user_uid_registry")

@@ -20,6 +20,7 @@ import type { FormEvent } from "react";
 import { useEffect, useState } from "react";
 
 import { Reads } from "~/api";
+import { CatalogSearch, type Lookup } from "~/components/CatalogSearch";
 import { Button } from "~/components/Button";
 import { Field, FormError } from "~/components/Field";
 import { Modal } from "~/components/Modal";
@@ -30,17 +31,17 @@ import type { Read } from "~/types/api";
 
 interface ReadFormModalProps {
   open: boolean;
-  uid?: string;
-  aid?: string;
+  user?: Lookup;
+  article?: Lookup;
   onClose: () => void;
   onSaved?: (read: Read) => void;
 }
 
-export function ReadFormModal({ aid: presetAid, onClose, onSaved, open, uid: presetUid }: ReadFormModalProps) {
+export function ReadFormModal({ article: presetArticle, onClose, onSaved, open, user: presetUser }: ReadFormModalProps) {
   const toast = useToast();
   const queryClient = useQueryClient();
-  const [uid, setUid] = useState("");
-  const [aid, setAid] = useState("");
+  const [user, setUser] = useState<Lookup>({ text: "" });
+  const [article, setArticle] = useState<Lookup>({ text: "" });
   const [length, setLength] = useState("30");
   const [agree, setAgree] = useState(false);
   const [share, setShare] = useState(false);
@@ -48,20 +49,20 @@ export function ReadFormModal({ aid: presetAid, onClose, onSaved, open, uid: pre
 
   useEffect(() => {
     if (open) {
-      setUid(presetUid ?? "");
-      setAid(presetAid ?? "");
+      setUser({ text: "" });
+      setArticle({ text: "" });
       setLength("30");
       setAgree(false);
       setShare(false);
       setComment("");
     }
-  }, [open, presetAid, presetUid]);
+  }, [open]);
 
   const mutation = useMutation({
-    mutationFn: () =>
+    mutationFn: ({ uid, aid }: { uid: string; aid: string }) =>
       Reads.create({
-        uid: uid.trim(),
-        aid: aid.trim(),
+        uid,
+        aid,
         readTimeLength: length.trim() === "" ? null : Number(length),
         aggreeOrNot: agree,
         shareOrNot: share,
@@ -78,7 +79,9 @@ export function ReadFormModal({ aid: presetAid, onClose, onSaved, open, uid: pre
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    mutation.mutate();
+    const uid = (presetUser ?? user).id;
+    const aid = (presetArticle ?? article).id;
+    if (uid && aid) mutation.mutate({ uid, aid });
   };
 
   return (
@@ -99,13 +102,9 @@ export function ReadFormModal({ aid: presetAid, onClose, onSaved, open, uid: pre
       }
     >
       <form id="read-form" className="space-y-4" onSubmit={handleSubmit}>
-        <div className="grid gap-4 sm:grid-cols-3">
-          <Field label="User uid" htmlFor="read-uid" required>
-            <input id="read-uid" className="input" required disabled={presetUid !== undefined} value={uid} onChange={(event) => setUid(event.target.value)} />
-          </Field>
-          <Field label="Article aid" htmlFor="read-aid" required>
-            <input id="read-aid" className="input" required disabled={presetAid !== undefined} value={aid} onChange={(event) => setAid(event.target.value)} />
-          </Field>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <CatalogSearch kind="user" value={presetUser ?? user} onChange={setUser} disabled={!!presetUser} required />
+          <CatalogSearch kind="article" value={presetArticle ?? article} onChange={setArticle} disabled={!!presetArticle} required />
           <Field label="Read time (s)" htmlFor="read-length">
             <input id="read-length" type="number" min={0} className="input" value={length} onChange={(event) => setLength(event.target.value)} />
           </Field>

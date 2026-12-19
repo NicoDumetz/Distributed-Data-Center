@@ -1,6 +1,6 @@
 # Distributed Data Center
 
-Course project for Distributed Database Systems. The backend uses FastAPI, two MySQL DBMSs for the prescribed fragments, and HDFS for article content. The React frontend is unchanged. Use synthetic or anonymized data only; the unauthenticated catalogue is not intended for production personal data.
+Course project for Distributed Database Systems. The backend uses FastAPI, two MySQL DBMSs for the prescribed fragments, and HDFS for article content. Use synthetic or anonymized data only; the unauthenticated catalogue is not intended for production personal data.
 
 ## Local development
 
@@ -21,7 +21,11 @@ python -m uvicorn backend.main:app --reload
 
 ## Course schema and placement
 
-Alembic `upgrade head` connects to both DBMSs. The single initial migration creates the final schema: five course tables on both fragments; accounts, audit_logs, database_registry, migration_operations, hdfs_content_checksums, user_uid_registry, user_uid_sequence, and bulk_load_operations only on DBMS1. The empty UID registry and sequence serialize explicit and generated UID reservations before a new user is written to its region fragment. This squashed migration is for fresh databases only; recreate the database schema, including its old `alembic_version` table, before applying it. It does not upgrade databases stamped with the removed revisions.
+Alembic applies a single revision, `0001_initial_schema`, to both DBMSs. The five course tables exist on both fragments. DBMS1 also holds accounts, audit logs, the database registry, migration and bulk-load operations, HDFS checksums, and the global registries and sequences for user and article IDs.
+
+For a fresh installation, run `python -m alembic -c alembic.ini upgrade head`. If both databases already applied the former `0002_article_aids` revision, verify that DBMS1 contains `article_aid_registry` and `article_aid_sequence` with sequence row `id=1`. After confirming the schema matches, run `python -m alembic -c alembic.ini stamp --purge 0001_initial_schema` once to align the version markers. Stamping only changes Alembic metadata. An older installation at the original `0001_initial_schema` without the article ID tables needs those tables and the sequence row added before using automatic article IDs.
+
+Omit `aid` when calling `POST /articles` to receive the next numeric ID as a string. The first reservation checks both fragments for existing numeric IDs. Explicit IDs and generator imports remain supported and advance the sequence when numeric. A failed write can leave a gap. Both science copies share the same ID and timestamp. Updates must supply the original `aid`.
 
 | Table | Placement |
 | --- | --- |
@@ -98,11 +102,27 @@ The Monitoring page and standby status endpoint report automatic failover as blo
 
 ### DBMS expansion and retirement
 
-`./dev.sh dbms3` starts the fixed DBMS3 Compose profile. Configure its credentials in `.env`; `POST /admin/monitoring/databases/expand` validates a distinct writable endpoint, copies and verifies Science articles and Be-Read, and registers it as an additional Science replica. Required User, Read, and Technology placements remain on DBMS1/DBMS2. `POST /admin/monitoring/databases/DBMS3/retire` with `{"dry_run":true}` simulates retirement; `false` retires the registry entry only after replica verification. It never removes server data or a volume. DBMS1/DBMS2 retirement is refused. Expansion does not rebalance other fragments.
+Configure `DBMS3_HOST`, `DBMS3_PORT`, `DBMS3_USER` and `DBMS3_ROOT_PASSWORD` in `.env`. For a configured local host, `./dev.sh all` starts the optional MySQL server on loopback. You can also start it separately with `./dev.sh dbms3`. Starting the server alone does not register a replica.
+
+In **Live Architecture**, an administrator can use **Add DBMS3** to copy Science article metadata and its Be-Read aggregates from DBMS1. The backend checks that DBMS3 is distinct and writable, compares counts and hashes, then registers the verified copy. When active, DBMS3 receives Science creates, edits and content references, plus a refresh after article imports and Be-Read rebuilds. DBMS1 and DBMS2 retain all mandatory placements. A failure of the optional copy leaves successful primary writes intact. **Replicate data** retries the full copy and verification. The diagram shows live DBMS3 counts and animates the request and response.
+
+**Remove DBMS3** previews the matching counts before confirmation. The backend verifies the copy again before marking the registry entry retired. This stops new copies to DBMS3 and retains the server, data and volume. DBMS1 and DBMS2 cannot be retired. Re-adding DBMS3 refreshes the stored copy.
+
+The admin API exposes `GET /admin/monitoring/databases/DBMS3` for status, `POST /admin/monitoring/databases/expand` for registration, `POST /admin/monitoring/databases/DBMS3/replicate` for a full refresh and `POST /admin/monitoring/databases/DBMS3/retire` with `{"dry_run":true}` for preview or `{"dry_run":false}` for confirmed retirement.
 
 ### Inter-data-center copy
 
-infra/compose.dc2.yaml defines a separately configured destination. Start it with docker compose --project-name dc2 --env-file .env -f infra/compose.dc2.yaml up -d --wait. Configure DC2_* in .env. POST /admin/migrations/interdc starts or resumes a bounded copy of assigned MySQL fragments, the global user UID registry, and /articles HDFS files; poll GET /admin/migrations/interdc or GET /admin/migrations/interdc/{operation_id}. Progress, errors, lease, and source/destination identifiers are stored in DBMS1's migration_operations table. A unique active-operation slot plus an expiring database lease prevents concurrent workers from claiming the same migration; retrying after a worker/app restart resumes the idempotent copy. It verifies row counts and SHA-256, preserves the source, and does not change routing. No live cutover or automatic source deletion is implemented.
+Configure the `DC2_*` settings from `.env.example` in `.env` before first startup. Choose separate MySQL passwords and restart an already running API after changing its environment.
+
+```bash
+./dev.sh dc2          # Start the independent destination and wait for both DataNodes
+./dev.sh dc2 status   # Show DC2 containers
+./dev.sh dc2 stop     # Remove DC2 containers and network, keeping the volumes
+```
+
+The `dc2` Compose project uses `infra/compose.dc2.yaml` and publishes ports on loopback. The default NameNode UI is <http://127.0.0.1:19870>. Starting or stopping DC2 leaves DC1 running. Starting DC2 does not trigger a migration.
+
+POST /admin/migrations/interdc starts or resumes a bounded copy of assigned MySQL fragments, the global user UID registry, and /articles HDFS files; poll GET /admin/migrations/interdc or GET /admin/migrations/interdc/{operation_id}. Progress, errors, lease, and source/destination identifiers are stored in DBMS1's migration_operations table. A unique active-operation slot plus an expiring database lease prevents concurrent workers from claiming the same migration; retrying after a worker/app restart resumes the idempotent copy. It verifies row counts and SHA-256, preserves the source, and does not change routing. No live cutover or automatic source deletion is implemented.
 
 ## Database-only reset
 
@@ -131,7 +151,7 @@ backend/
 ├── api/                 # HTTP routers, auth dependencies, errors, audit
 ├── core/                # settings and domain errors
 ├── db/                  # connections, course models, placement, repositories
-├── migrations/          # single initial schema migration for fresh databases
+├── migrations/          # Alembic schema migrations
 ├── schemas/              # request and response models
 ├── services/             # catalogue, bulk load, monitoring and operations
 ├── storage/              # WebHDFS client

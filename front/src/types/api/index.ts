@@ -97,7 +97,7 @@ export interface CourseUserQuery extends PageQuery {
 }
 
 export interface ArticleInput {
-  aid: string;
+  aid?: string;
   title: string;
   category: Category;
   abstract?: string | null;
@@ -110,6 +110,7 @@ export interface ArticleInput {
 }
 
 export interface Article extends ArticleInput {
+  aid: string;
   id: string;
   timestamp: string;
 }
@@ -290,6 +291,16 @@ export interface StandbyPromotion {
   next_step: string;
 }
 
+export type Dbms3Action = "add" | "replicate" | "check" | "remove";
+
+export interface Dbms3Status {
+  active: boolean;
+  available?: boolean;
+  sync_failed?: boolean;
+  articles?: number;
+  be_read?: number;
+}
+
 export interface DbmsExpansion {
   dbms_id: string;
   state: string;
@@ -450,7 +461,8 @@ export interface DataNodeList {
 
 export type ClusterOperationKind = "add" | "decommission" | "recommission";
 
-export type ClusterOperationStatus = "queued" | "running" | "completed" | "refused" | "failed";
+// "unavailable" is a local status when the backend has lost the operation ID.
+export type ClusterOperationStatus = "queued" | "running" | "completed" | "refused" | "failed" | "unavailable";
 
 export interface ClusterOperation {
   operation_id: string;

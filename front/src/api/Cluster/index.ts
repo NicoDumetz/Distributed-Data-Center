@@ -31,6 +31,11 @@ export class Cluster {
     return data;
   }
 
+  static async topology(): Promise<DataNodeList> {
+    const { data } = await http.get<DataNodeList>(`${Cluster.endpoint}/datanodes`, { params: { details: false } });
+    return data;
+  }
+
   static async refreshDataNodes(): Promise<DataNodeList> {
     const { data } = await http.post<DataNodeList>(`${Cluster.endpoint}/datanodes/refresh`);
     return data;

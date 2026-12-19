@@ -1,1 +1,3 @@
 # Add one DataNode hostname per line before running dfsadmin -refreshNodes.
+datanode2
+datanode4

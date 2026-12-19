@@ -37,7 +37,7 @@ export class Articles {
     return data;
   }
 
-  static async update(aid: string, payload: ArticleInput): Promise<Article> {
+  static async update(aid: string, payload: ArticleInput & { aid: string }): Promise<Article> {
     const { data } = await http.put<Article>(`${Articles.endpoint}/${encodeURIComponent(aid)}`, payload);
     return data;
   }

@@ -19,8 +19,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
-from threading import Lock
-from sqlalchemy import select, text
+from threading import Event, Lock
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.mysql import insert
 from backend.core.errors import InvalidRequest, ResourceNotFound, ServiceUnavailable
 from backend.db.connection import getEngine, getExpansionEngine, openSession
@@ -30,19 +30,76 @@ from backend.db.upserts import updateOnDuplicate
 
 logger = logging.getLogger(__name__)
 _operation_lock = Lock()
+_sync_failed = Event()
 
 
-def expandConfiguredDbms() -> dict[str, object]:
+def activeReplica() -> DatabaseRegistry | None:
+    with openSession(DatabaseFragment.DBMS1) as session:
+        row = session.get(DatabaseRegistry, "DBMS3")
+        return row if row and row.state == "ACTIVE" else None
+
+
+def configuredTarget():
+    try:
+        return getExpansionEngine()
+    except (RuntimeError, ValueError) as error:
+        raise ServiceUnavailable("Configure DBMS3 in .env and start it with ./dev.sh dbms3") from error
+
+
+def registeredTarget(row: DatabaseRegistry):
+    target = configuredTarget()
+    if (target.url.host, target.url.port) != (row.hostname, row.port):
+        raise InvalidRequest("Configured DBMS3 does not match its registration")
+    return target
+
+
+def dbms3Status() -> dict[str, object]:
+    row = activeReplica()
+    if row is None:
+        return {"active": False}
+    try:
+        with registeredTarget(row).connect() as connection:
+            articles = connection.scalar(select(func.count()).select_from(Article).where(Article.category == "science"))
+            aggregates = connection.scalar(select(func.count()).select_from(BeRead))
+        return {"active": True, "available": True, "articles": articles, "be_read": aggregates, "sync_failed": _sync_failed.is_set()}
+    except Exception:
+        return {"active": True, "available": False}
+
+
+def syncActiveReplica(aid: str | None = None) -> None:
+    """Keep optional copies separate from the success of mandatory fragment writes."""
+    with _operation_lock:
+        try:
+            row = activeReplica()
+            if row is None:
+                return
+            target = registeredTarget(row)
+            if aid is None:
+                copyScienceReplica()
+            else:
+                copyRows(Article, (Article.category == "science") & (Article.aid == aid), target)
+        except Exception:
+            _sync_failed.set()
+            logger.exception("DBMS3 replication failed. Run Replicate data to retry.")
+
+
+def expandConfiguredDbms(*, refresh: bool = False) -> dict[str, object]:
     if not _operation_lock.acquire(blocking=False):
         raise InvalidRequest("A DBMS administration operation is already running")
     try:
+        if refresh and not activeReplica():
+            raise InvalidRequest("Add DBMS3 before replicating data")
         return copyScienceReplica()
+    except Exception:
+        _sync_failed.set()
+        raise
     finally:
         _operation_lock.release()
 
 
 def copyScienceReplica() -> dict[str, object]:
-    target = getExpansionEngine()
+    row = activeReplica()
+    target = registeredTarget(row) if row else configuredTarget()
     identity = validateExpansionTarget(target)
     Article.__table__.create(target, checkfirst=True)
     BeRead.__table__.create(target, checkfirst=True)
@@ -56,6 +113,7 @@ def copyScienceReplica() -> dict[str, object]:
     if source_digest != target_digest or source_aggregate_digest != target_aggregate_digest:
         raise ServiceUnavailable("DBMS3 science copy failed row-count or SHA-256 verification")
     registerDbms(identity[0], identity[1])
+    _sync_failed.clear()
     return {"dbms_id": "DBMS3", "state": "ACTIVE", "role": "SCIENCE_REPLICA", "counts": counts, "article_verification": {"rows": target_digest[0], "sha256": target_digest[1]}, "aggregate_verification": {"rows": target_aggregate_digest[0], "sha256": target_aggregate_digest[1]}, "verified_at": datetime.now(timezone.utc)}
 
 
@@ -130,6 +188,15 @@ def registerDbms(host: str, port: int) -> None:
 
 
 def retireConfiguredDbms(dbms_id: str, dry_run: bool) -> dict[str, object]:
+    if not _operation_lock.acquire(blocking=False):
+        raise InvalidRequest("A DBMS administration operation is already running")
+    try:
+        return verifyRetirement(dbms_id, dry_run)
+    finally:
+        _operation_lock.release()
+
+
+def verifyRetirement(dbms_id: str, dry_run: bool) -> dict[str, object]:
     if dbms_id != "DBMS3":
         raise InvalidRequest("DBMS1 and DBMS2 host required user/read/category fragments and cannot be retired")
     with openSession(DatabaseFragment.DBMS1) as session:
@@ -137,14 +204,17 @@ def retireConfiguredDbms(dbms_id: str, dry_run: bool) -> dict[str, object]:
         if row is None or row.state != "ACTIVE":
             raise ResourceNotFound("No active DBMS3 registration exists")
         location = (row.hostname, row.port)
+    engine = registeredTarget(row)
+    validateExpansionTarget(engine)
     source = tableDigest(getEngine(DatabaseFragment.DBMS1), Article, Article.category == "science")
-    target = tableDigest(getExpansionEngine(), Article, Article.category == "science")
+    target = tableDigest(engine, Article, Article.category == "science")
     source_aggregates = tableDigest(getEngine(DatabaseFragment.DBMS1), BeRead, BeRead.aid.in_(scienceAids()))
-    target_aggregates = tableDigest(getExpansionEngine(), BeRead, BeRead.aid.in_(scienceAids()))
+    target_aggregates = tableDigest(engine, BeRead, BeRead.aid.in_(scienceAids()))
     safe = source == target and source_aggregates == target_aggregates
     result = {"dbms_id": dbms_id, "dry_run": dry_run, "safe_to_retire": safe, "verified_articles": source[0], "verified_aggregates": source_aggregates[0], "replica_matches": safe, "source_preserved": True, "server_or_volume_deleted": False}
     if not safe:
-        raise InvalidRequest("DBMS3 science replica is unavailable or inconsistent; retirement is refused")
+        _sync_failed.set()
+        raise InvalidRequest("DBMS3 differs from DBMS1. Replicate data before removing DBMS3.")
     if not dry_run:
         with openSession(DatabaseFragment.DBMS1) as session, session.begin():
             row = session.get(DatabaseRegistry, dbms_id)

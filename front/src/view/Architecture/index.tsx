@@ -16,7 +16,7 @@
 // ===========================================================================
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, BookOpen, FilePlus2, Plus, UserPlus } from "lucide-react";
+import { Activity, BookOpen, FilePlus2, Loader2, Plus, UserPlus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Cluster as ClusterApi, Health } from "~/api";
@@ -33,6 +33,7 @@ import { useToast } from "~/contexts/Toast";
 import type { ActivityEvent } from "~/helpers/Activity";
 import { subscribeActivity } from "~/helpers/Activity";
 import { http } from "~/helpers/Api";
+import { decommissionBlocker } from "~/view/Cluster/decommission";
 import { errorMessage } from "~/helpers/Errors";
 import type { ClusterOperation, CourseUser, DataNode, Fragment, Page, Article } from "~/types/api";
 import { nodeId } from "~/view/Cluster/DataNodeCard";
@@ -45,8 +46,11 @@ import type { DiagramDataNode, NodeCondition } from "./Diagram";
 import { Diagram } from "./Diagram";
 import type { Box } from "./layout";
 import { BLOCK_COLOR, CONTROL_COLOR, FRAGMENT_COLORS, REQUEST_COLOR, dataNodeBoxes, routes } from "./layout";
+import { ReplicaControls } from "./ReplicaControls";
+import { useReplica } from "./useReplica";
 import { usePackets } from "./usePackets";
 
+const topologyKey = [...queryKeys.dataNodes, "topology"] as const;
 const DATANODE_REFRESH_INTERVAL = 3000;
 const STORE_WINDOW = 45000;
 const LOG_SIZE = 14;
@@ -126,6 +130,10 @@ function EventTargets({ event }: { event: ActivityEvent }) {
       );
     case "read":
       return <Badge tone="amber">HDFS read</Badge>;
+    case "dbms3":
+      return <Badge tone="blue">DBMS1 → DBMS3</Badge>;
+    case "waiting":
+      return <Badge tone="slate">API</Badge>;
     case "cluster":
       return <Badge tone="slate">Cluster</Badge>;
     case "replica":
@@ -145,19 +153,23 @@ export default function Architecture() {
   const { isAdmin } = useAuth();
   const toast = useToast();
   const queryClient = useQueryClient();
-  const { highlight, highlighted, positions, send } = usePackets();
+  const packets = usePackets();
+  const { highlight, highlighted, positions, send, release } = packets;
+  const { status: replica, action: replicaAction, animateReplica, showWrite } = useReplica(isAdmin, packets);
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [modal, setModal] = useState<"user" | "article" | "read" | null>(null);
   const [pendingNode, setPendingNode] = useState<DiagramDataNode | null>(null);
   const [confirmAdd, setConfirmAdd] = useState(false);
   const [operations, setOperations] = useState<ClusterOperation[]>([]);
+  const commands = useRef(new Map<string, { requestId: string; box?: Box; started: number }>());
+  const [waiting, setWaiting] = useState<Record<string, string>>({});
   const storeExpectedUntil = useRef(0);
   const storeStartedAt = useRef(0);
   const previousNodes = useRef<Map<string, { blocks: number; condition: NodeCondition }> | null>(null);
 
   const counts = useQuery({ queryKey: ["architecture", "counts"], queryFn: fragmentCounts });
   const readiness = useQuery({ queryKey: queryKeys.readiness, queryFn: Health.readiness, refetchInterval: 5000 });
-  const dataNodes = useQuery({ queryKey: queryKeys.dataNodes, queryFn: ClusterApi.dataNodes, enabled: isAdmin, refetchInterval: DATANODE_REFRESH_INTERVAL });
+  const dataNodes = useQuery({ queryKey: topologyKey, queryFn: ClusterApi.topology, retry: 1, enabled: isAdmin, refetchInterval: DATANODE_REFRESH_INTERVAL });
 
   const diagramNodes = useMemo<DiagramDataNode[] | null>(
     () => (isAdmin ? (dataNodes.data?.nodes ?? []).map((node) => ({ node, id: nodeId(node), condition: dataNodeCondition(node), label: dataNodeLabel(node) })) : null),
@@ -175,36 +187,105 @@ export default function Architecture() {
 
   const refreshStorage = useCallback(
     (delays: number[]) => {
-      delays.forEach((delay) => window.setTimeout(() => void queryClient.refetchQueries({ queryKey: queryKeys.dataNodes }, { cancelRefetch: false }), delay));
+      delays.forEach((delay) => window.setTimeout(() => void queryClient.refetchQueries({ queryKey: topologyKey }, { cancelRefetch: false }), delay));
     },
     [queryClient],
   );
 
+  const finishCommand = useCallback((key: string, success: boolean) => {
+    const command = commands.current.get(key);
+    if (!command) return;
+    commands.current.delete(key);
+    const color = success ? "#059669" : "#e11d48";
+    let delay = release(command.requestId);
+    if (command.box) {
+      delay = send(routes.nameNodeToDataNode(command.box).reverse(), color, { delay, duration: 650 });
+    }
+    delay = send(routes.nameNodeToApi, color, { delay, duration: 400 });
+    send(routes.apiToConsole, color, { delay, duration: HOP });
+    highlight("console", color, delay + HOP);
+  }, [highlight, release, send]);
+
   const animate = useCallback(
     (event: ActivityEvent) => {
+      if (event.kind === "dbms3") {
+        animateReplica(event);
+        return;
+      }
       if (event.kind === "replica") {
         return;
       }
-      highlight("console", REQUEST_COLOR, 0, 500);
-      send(routes.consoleToApi, REQUEST_COLOR, { duration: HOP });
-      highlight("api", REQUEST_COLOR, HOP, 700);
+      if (event.kind === "waiting" || event.kind === "cluster") {
+        const { requestId, phase } = event;
+        if (event.kind === "cluster" && !isAdmin) return;
+        setWaiting((current) => {
+          const next = { ...current };
+          if (phase === "start") next[requestId] = event.label;
+          else delete next[requestId];
+          return next;
+        });
+        if (event.kind === "waiting") {
+          if (phase === "start") {
+            send(routes.consoleToApi, REQUEST_COLOR, { duration: 300, hold: requestId });
+          } else {
+            const delay = release(requestId);
+            if (phase === "error") send(routes.apiToConsole, "#e11d48", { delay, duration: HOP });
+          }
+          return;
+        }
+        if (phase === "error") {
+          finishCommand(requestId, false);
+          return;
+        }
+        if (!commands.current.has(requestId)) {
+          const box = event.nodeId ? latest.current.boxById.get(event.nodeId) : undefined;
+          commands.current.set(requestId, { requestId, box, started: event.at - event.durationMs });
+          highlight("console", REQUEST_COLOR, 0, 500);
+          send(routes.consoleToApi, REQUEST_COLOR, { duration: HOP });
+          highlight("api", REQUEST_COLOR, HOP, 500);
+          send(routes.apiToNameNode, CONTROL_COLOR, { delay: HOP, duration: 400, hold: box ? undefined : requestId });
+          highlight("namenode", CONTROL_COLOR, HOP + 400);
+          if (box) {
+            send(routes.nameNodeToDataNode(box), BLOCK_COLOR, { delay: HOP + 400, duration: 650, hold: requestId });
+            highlight(`datanode:${event.nodeId}`, BLOCK_COLOR, HOP + 1050);
+          }
+        }
+        if (event.result) {
+          const operation = event.result;
+          const command = commands.current.get(requestId)!;
+          commands.current.delete(requestId);
+          commands.current.set(operation.operation_id, command);
+          setOperations((current) => [operation, ...current]);
+        }
+        return;
+      }
+      const hop = event.fromApi ? 0 : HOP;
+      if (!event.fromApi) {
+        highlight("console", REQUEST_COLOR, 0, 500);
+        send(routes.consoleToApi, REQUEST_COLOR, { duration: hop });
+      }
+      highlight("api", REQUEST_COLOR, hop, 700);
       if (event.kind === "metadata") {
         event.fragments.forEach((fragment) => {
-          send(routes.apiToDatabase(fragment), FRAGMENT_COLORS[fragment], { delay: HOP, duration: 850 });
-          highlight(fragment, FRAGMENT_COLORS[fragment], HOP + 850, 1000);
+          send(routes.apiToDatabase(fragment), FRAGMENT_COLORS[fragment], { delay: hop, duration: 850 });
+          highlight(fragment, FRAGMENT_COLORS[fragment], hop + 850, 1000);
         });
         if (event.method !== "get") {
+          if (event.resource === "be-read" || (event.resource === "article" && event.fragments.includes("dbms1"))) {
+            showWrite(hop + 850);
+          }
           void queryClient.invalidateQueries({ queryKey: ["architecture", "counts"] });
         }
         return;
       }
       if (event.kind === "store") {
+        if (event.fragments.includes("dbms1")) showWrite(hop + 850);
         event.fragments.forEach((fragment) => {
-          send(routes.apiToDatabase(fragment), FRAGMENT_COLORS[fragment], { delay: HOP, duration: 850 });
-          highlight(fragment, FRAGMENT_COLORS[fragment], HOP + 850, 1000);
+          send(routes.apiToDatabase(fragment), FRAGMENT_COLORS[fragment], { delay: hop, duration: 850 });
+          highlight(fragment, FRAGMENT_COLORS[fragment], hop + 850, 1000);
         });
-        send(routes.apiToNameNode, CONTROL_COLOR, { delay: HOP, duration: 500 });
-        highlight("namenode", CONTROL_COLOR, HOP + 500, 800);
+        send(routes.apiToNameNode, CONTROL_COLOR, { delay: hop, duration: 500 });
+        highlight("namenode", CONTROL_COLOR, hop + 500, 800);
         if (event.files > 0) {
           storeExpectedUntil.current = Date.now() + STORE_WINDOW;
           storeStartedAt.current = storeStartedAt.current > Date.now() - STORE_WINDOW ? storeStartedAt.current : event.at;
@@ -213,26 +294,21 @@ export default function Architecture() {
         return;
       }
       if (event.kind === "read") {
-        send(routes.apiToNameNode, CONTROL_COLOR, { delay: HOP, duration: 500 });
-        highlight("namenode", CONTROL_COLOR, HOP + 500, 700);
+        send(routes.apiToNameNode, CONTROL_COLOR, { delay: hop, duration: 500 });
+        highlight("namenode", CONTROL_COLOR, hop + 500, 700);
         const sources = (latest.current.diagramNodes ?? []).filter((item) => item.condition === "ok" && (item.node.block_count ?? 0) > 0).slice(0, 2);
         sources.forEach((item, index) => {
           const box = latest.current.boxById.get(item.id);
           if (box) {
-            highlight(`datanode:${item.id}`, BLOCK_COLOR, HOP + 500 + index * 150, 800);
-            send(routes.dataNodeToApi(box), BLOCK_COLOR, { delay: HOP + 650 + index * 150, duration: 800 });
+            highlight(`datanode:${item.id}`, BLOCK_COLOR, hop + 500 + index * 150, 800);
+            send(routes.dataNodeToApi(box), BLOCK_COLOR, { delay: hop + 650 + index * 150, duration: 800 });
           }
         });
-        send(routes.apiToConsole, BLOCK_COLOR, { delay: HOP + 1550, duration: HOP });
+        send(routes.apiToConsole, BLOCK_COLOR, { delay: hop + 1550, duration: HOP });
         return;
       }
-      send(routes.apiToNameNode, CONTROL_COLOR, { delay: HOP, duration: 500 });
-      if (event.nodeId) {
-        highlight(`datanode:${event.nodeId}`, "#f59e0b", HOP + 500, 1500);
-      }
-      refreshStorage([1000, 3000]);
     },
-    [highlight, queryClient, refreshStorage, send],
+    [animateReplica, finishCommand, highlight, isAdmin, queryClient, refreshStorage, release, send, showWrite],
   );
 
   const log = useCallback((event: ActivityEvent) => setEvents((current) => [event, ...current].slice(0, LOG_SIZE)), []);
@@ -240,14 +316,18 @@ export default function Architecture() {
   useEffect(
     () =>
       subscribeActivity((event) => {
-        log(event);
+        if ((event.kind === "cluster" || event.kind === "dbms3") && !isAdmin) return;
+        if (event.kind === "dbms3") {
+          if (event.phase !== "start") log(event);
+        } else if (event.kind !== "waiting" && event.kind !== "cluster") log(event);
+        else if (event.phase === "error") log({ ...event, label: `${event.label} failed` });
         animate(event);
       }),
-    [animate, log],
+    [animate, isAdmin, log],
   );
 
   useEffect(() => {
-    if (!diagramNodes) {
+    if (!diagramNodes || !dataNodes.data) {
       return;
     }
     const next = new Map(diagramNodes.map((item) => [item.id, { blocks: item.node.block_count ?? 0, condition: item.condition }]));
@@ -304,45 +384,46 @@ export default function Architecture() {
       }
       highlight(`datanode:${gain.id}`, BLOCK_COLOR, index * 300 + 1100, 900);
     });
-  }, [boxById, diagramNodes, highlight, log, send]);
+  }, [boxById, dataNodes.data, diagramNodes, highlight, log, send]);
 
   const nodeAction = useMutation({
     mutationFn: (item: DiagramDataNode) => (item.condition === "ok" ? ClusterApi.decommission(item.id) : ClusterApi.recommission(item.id)),
-    onSuccess: (operation) => {
-      setOperations((current) => [operation, ...current]);
-      setPendingNode(null);
-    },
+    onMutate: () => setPendingNode(null),
     onError: (error) => toast.error("Cluster operation refused", errorMessage(error)),
   });
 
   const addNode = useMutation({
     mutationFn: ClusterApi.addDataNode,
-    onSuccess: (operation) => {
-      setOperations((current) => [operation, ...current]);
-      setConfirmAdd(false);
-      toast.info("DataNode requested", `Starting ${operation.node_id}; it appears on the diagram once the NameNode sees it.`);
-    },
-    onError: (error) => {
-      setConfirmAdd(false);
-      toast.error("Cluster operation refused", errorMessage(error));
-    },
+    onMutate: () => setConfirmAdd(false),
+    onError: (error) => toast.error("Cluster operation refused", errorMessage(error)),
   });
-  const operationRunning = operations.some((operation) => !isTerminal(operation));
+  const activeOperation = operations.find((operation) => !isTerminal(operation));
+  const operationRunning = !!activeOperation || nodeAction.isPending || addNode.isPending || commands.current.size > 0;
 
-  const updateOperation = (operation: ClusterOperation) => {
+  const updateOperation = useCallback((operation: ClusterOperation) => {
+    const command = commands.current.get(operation.operation_id);
+    if (!command) return;
     setOperations((current) => current.map((item) => (item.operation_id === operation.operation_id ? operation : item)));
     if (isTerminal(operation)) {
+      finishCommand(operation.operation_id, operation.status === "completed");
+      const at = Date.now();
+      log({
+        id: operation.operation_id, at, kind: "cluster", phase: "accepted", requestId: command.requestId,
+        label: `${operation.operation} ${operation.node_id} · ${operation.status}`,
+        nodeId: operation.node_id, durationMs: at - command.started,
+      });
       refreshStorage([0, 4000]);
     }
-  };
+  }, [finishCommand, log, refreshStorage]);
 
+  const blocker = decommissionBlocker(dataNodes.data);
   const decommissioning = pendingNode?.condition === "ok";
 
   return (
     <div>
       <PageHeader
         title="Live architecture"
-        description="Every request sent by this console is drawn as it happens: users and reads go to the DBMS of their region, science articles are written to both DBMS, files become HDFS blocks replicated across DataNodes. Actions made in other tabs are shown too."
+        description="Every request sent by this console is drawn as it happens: users and reads go to the DBMS of their region, science articles go to both primary databases and any active DBMS3 replica, files become HDFS blocks replicated across DataNodes. Actions made in other tabs are shown too."
         actions={
           <>
             <Button variant="secondary" icon={<UserPlus className="h-4 w-4" />} onClick={() => setModal("user")}>
@@ -366,19 +447,46 @@ export default function Architecture() {
       <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_20rem]">
         <div className="space-y-6">
           <Card>
+            {isAdmin && <ReplicaControls status={replica.data} action={replicaAction} error={replica.isError} retry={() => void replica.refetch()} />}
             <CardBody className="px-3 py-3 sm:px-4">
               <Diagram
+                replica={isAdmin ? replica.data : undefined}
+                replicaAction={replicaAction}
                 apiCondition={readiness.isError ? "down" : "ok"}
                 databaseConditions={{ dbms1: checkCondition(readiness.data?.checks.dbms1.status), dbms2: checkCondition(readiness.data?.checks.dbms2.status) }}
                 nameNodeCondition={checkCondition(readiness.data?.checks.namenode.status)}
                 counts={fragmentTotals}
                 dataNodes={diagramNodes}
+                nodeStatus={dataNodes.isPending ? "loading" : dataNodes.isError ? "error" : "ready"}
                 replication={dataNodes.data?.replication_factor ?? null}
                 underReplicated={dataNodes.data?.under_replicated_blocks ?? null}
                 positions={positions}
                 highlighted={highlighted}
-                onDataNodeClick={isAdmin ? setPendingNode : undefined}
+                onDataNodeClick={isAdmin && !operationRunning ? (item) => {
+                  if (item.condition === "ok" && blocker) {
+                    toast.info("Decommission unavailable", blocker);
+                    return;
+                  }
+                  setPendingNode(item);
+                } : undefined}
               />
+              {isAdmin && blocker && !operationRunning && !dataNodes.isError && (
+                <p role="status" className="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900">{blocker}</p>
+              )}
+              {isAdmin && dataNodes.isError && (
+                <div role="alert" className="flex items-center justify-center gap-3 py-2 text-sm text-rose-700">
+                  {dataNodes.data ? "DataNode refresh failed. Showing the last known state." : "Could not reach the NameNode."}
+                  <button className="underline" disabled={dataNodes.isFetching} onClick={() => void dataNodes.refetch()}>Retry</button>
+                </div>
+              )}
+              {(activeOperation || Object.keys(waiting).length > 0) && (
+                <div role="status" className="flex items-center gap-2 rounded-lg bg-slate-50 px-4 py-3 text-sm text-slate-700">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-brand-600" />
+                  {activeOperation
+                    ? `${activeOperation.operation} ${activeOperation.node_id} · ${activeOperation.progress}`
+                    : `${Object.values(waiting).join(", ")} · Waiting for response…`}
+                </div>
+              )}
             </CardBody>
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-slate-100 px-5 py-3 text-xs text-slate-500">
               <span className="flex items-center gap-1.5">
@@ -396,7 +504,7 @@ export default function Architecture() {
               <span className="flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-full" style={{ background: BLOCK_COLOR }} /> HDFS block
               </span>
-              {isAdmin ? <span className="ml-auto">Click a DataNode to decommission or recommission it.</span> : null}
+              {isAdmin ? <span className="ml-auto">{operationRunning ? "Cluster operation in progress" : blocker ? "Click an excluded DataNode to recommission it." : "Click a DataNode to decommission or recommission it."}</span> : null}
             </div>
           </Card>
           <OperationTracker operations={operations} onUpdate={updateOperation} />
@@ -439,7 +547,15 @@ export default function Architecture() {
             ? "HDFS stops placing new blocks on this node and copies its replicas to the other DataNodes. Watch the block counters move on the diagram."
             : "The node is brought back into service and becomes a target for new block replicas again."
         }
-        onConfirm={() => pendingNode && nodeAction.mutate(pendingNode)}
+        onConfirm={() => {
+          if (!pendingNode) return;
+          if (decommissioning && blocker) {
+            setPendingNode(null);
+            toast.info("Decommission unavailable", blocker);
+            return;
+          }
+          nodeAction.mutate(pendingNode);
+        }}
         onClose={() => setPendingNode(null)}
       />
       <ConfirmDialog

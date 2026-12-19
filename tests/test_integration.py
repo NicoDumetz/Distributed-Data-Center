@@ -283,3 +283,70 @@ def testStandbyExpansionRetirementAndInterDcMigration(client):
     assert state.json()["status"] == "completed", state.json()
     assert state.json()["source_preserved"] is True
     assert state.json()["routing_switched"] is False
+
+
+def test_concurrent_article_creation_assigns_one_id_per_article(client):
+    barrier = Barrier(6)
+
+    def create(index):
+        category = "science" if index % 2 else "technology"
+        barrier.wait(timeout=10)
+        response = client.post("/articles", json={"title": f"Automatic ID {index}", "category": category})
+        assert response.status_code == 201
+        return response.json()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        articles = list(pool.map(create, range(6)))
+    assert len({row["aid"] for row in articles}) == 6
+    for row in articles:
+        assert row["aid"].isdecimal()
+        for fragment in DatabaseFragment:
+            with openSession(fragment) as session:
+                copy = session.get(Article, row["aid"])
+                if fragment in articleFragments(row["category"]):
+                    assert copy is not None
+                    assert (copy.title, copy.timestamp) == (row["title"], row["timestamp"])
+                else:
+                    assert copy is None
+    duplicate = {"title": "Duplicate", "category": "science", "aid": articles[0]["aid"]}
+    assert client.post("/articles", json=duplicate).status_code == 409
+    edited = {**articles[1], "title": "Updated title"}
+    assert client.put(f"/articles/{edited['aid']}", json=edited).json()["aid"] == edited["aid"]
+
+
+def test_dbms3_replica_lifecycle(client):
+    from backend.db.connection import getExpansionEngine
+
+    base = "/admin/monitoring/databases"
+    suffix = uuid.uuid4().hex[:10]
+    initially_active = client.get(f"{base}/DBMS3").json()["active"]
+    first = {"title": "Science replica", "category": "science", "aid": f"s-{suffix}", "articleTags": "example"}
+    other = {"title": "Technology", "category": "technology", "aid": f"t-{suffix}"}
+    assert client.post("/articles", json=first).status_code == 201
+    assert client.post("/articles", json=other).status_code == 201
+    added = client.post(f"{base}/expand")
+    assert added.status_code == 200, added.json()
+    assert client.get(f"{base}/DBMS3").json()["available"]
+    later = client.post("/articles", json={"title": "New science", "category": "science"}).json()
+    assert client.put(f"/articles/{later['aid']}", json={**later, "title": "Updated science"}).status_code == 200
+    user = client.post("/catalog/users", json={"name": "Replica test", "region": "Beijing"}).json()
+    assert client.post("/reads", json={"uid": user["uid"], "aid": later["aid"]}).status_code == 201
+    assert client.post("/admin/derived/be-read/rebuild").status_code == 200
+    with getExpansionEngine().connect() as replica:
+        assert replica.scalar(select(Article.title).where(Article.aid == later["aid"])) == "Updated science"
+        assert replica.scalar(select(Article.title).where(Article.aid == other["aid"])) is None
+        assert replica.scalar(select(BeRead.read_num).where(BeRead.aid == later["aid"])) == 1
+    with getExpansionEngine().begin() as replica:
+        replica.execute(Article.__table__.update().where(Article.aid == first["aid"]).values(title="Synthetic drift"))
+    assert client.post(f"{base}/DBMS3/retire", json={"dry_run": False}).status_code == 422
+    assert client.get(f"{base}/DBMS3").json()["sync_failed"]
+    assert client.post(f"{base}/DBMS3/replicate").status_code == 200
+    assert client.post(f"{base}/DBMS3/retire", json={"dry_run": True}).json()["safe_to_retire"]
+    assert client.get(f"{base}/DBMS3").json()["active"]
+    assert client.post(f"{base}/DBMS3/retire", json={"dry_run": False}).json()["state"] == "RETIRED"
+    assert not client.get(f"{base}/DBMS3").json()["active"]
+    assert client.post(f"{base}/DBMS3/replicate").status_code != 200
+    with getExpansionEngine().connect() as replica:
+        assert replica.scalar(select(Article.title).where(Article.aid == first["aid"])) == first["title"]
+    if initially_active:
+        assert client.post(f"{base}/expand").status_code == 200
