@@ -4,7 +4,7 @@ Course project for Distributed Database Systems. The backend uses FastAPI, two M
 
 ## Local development
 
-Run commands from the repository root. Copy `.env.example` to `.env`, then set local secrets (especially `AUTH_JWT_SECRET` and `ADMIN_PASSWORD`). Do not commit `.env`.
+Run commands from the repository root. Copy `.env.example` to `.env`, then set local secrets (especially `AUTH_JWT_SECRET` and `ADMIN_PASSWORD`). Do not commit `.env`. `./dev.sh backend` and `./dev.sh all` create the configured administrator from `.env` when it is missing; an existing account and password are left unchanged.
 
 ```bash
 cp .env.example .env
@@ -17,11 +17,11 @@ python -m backend.cli create-admin
 python -m uvicorn backend.main:app --reload
 ```
 
-`./dev.sh db`, `hdfs`, `backend`, `stop`, and `reset` control local services. `reset` removes Compose volumes and is destructive; it is unrelated to the safer database-only reset below. Swagger is at <http://127.0.0.1:8000/docs>. Authenticate with `POST /auth/login`, then use Swagger's **Authorize** button with `Bearer <access_token>`. Application login accounts live in `accounts`, separate from course `users`.
+`./dev.sh all` starts the Docker manager along with the databases, HDFS, backend, and frontend; set a random `DOCKER_MANAGER_TOKEN` of at least 32 characters in `.env` first. `./dev.sh db`, `hdfs`, `backend`, `manager`, `stop`, and `reset` control local services. `reset` removes Compose volumes and is destructive; it is unrelated to the safer database-only reset below. Swagger is at <http://127.0.0.1:8000/docs>. Authenticate with `POST /auth/login`, then use Swagger's **Authorize** button with `Bearer <access_token>`. Application login accounts live in `accounts`, separate from course `users`.
 
 ## Course schema and placement
 
-The initial Alembic revision 0001_initial_schema describes the course schema. Revision 0002_persistent_operations is additive and creates only technical metadata tables on DBMS1; it does not rewrite course tables or existing rows. upgrade head connects to both DBMSs; the five course tables exist on both, while accounts, audit_logs, database_registry, migration_operations, and hdfs_content_checksums exist only on DBMS1.
+Alembic `upgrade head` connects to both DBMSs. The single initial migration creates the final schema: five course tables on both fragments; accounts, audit_logs, database_registry, migration_operations, hdfs_content_checksums, user_uid_registry, user_uid_sequence, and bulk_load_operations only on DBMS1. The empty UID registry and sequence serialize explicit and generated UID reservations before a new user is written to its region fragment. This squashed migration is for fresh databases only; recreate the database schema, including its old `alembic_version` table, before applying it. It does not upgrade databases stamped with the removed revisions.
 
 | Table | Placement |
 | --- | --- |
@@ -56,6 +56,10 @@ python -m backend.cli load-data --generator-dir /tmp/db-generation --batch-size 
 
 The loader first waits for the NameNode to leave safe mode (default 300 seconds; configurable with HDFS_SAFE_MODE_WAIT_SECONDS). It streams SQL rows and writes bounded batches (1–5000 rows; default 500). Source files are SHA-256 hashed in 1 MiB chunks; HDFS transient errors use bounded exponential retries (HDFS_RETRY_ATTEMPTS, HDFS_RETRY_BACKOFF_SECONDS). After a confirmed upload, DBMS1's checksum registry stores the source SHA-256 plus the NameNode's HDFS checksum algorithm/value and file length. On later retries, the loader checks source SHA-256, HDFS length, and the actual HDFS checksum metadata; it does not download existing file contents. The HDFS checksum is a Hadoop block checksum, not a SHA-256 and is never compared to the source SHA-256. An existing file without a trusted registry entry is overwritten from the source once, even if its length matches; this establishes a trustworthy baseline without downloading it from HDFS. New writes are checked for expected length and checksum availability before saving the registry record. If an HDFS object changes after its baseline was recorded, checksum comparison detects it and the loader rewrites it. Identical SQL rows and indexed HDFS content are skipped; changed SQL values are upserted. SQL and HDFS are not one transaction: reports separate row and file failures, and retries are idempotent. Check content_failures before considering a load complete.
 
+The loader records completed SQL-table stages and individually verified HDFS content paths in DBMS1's `bulk_load_operations` table, included in the initial migration. A source manifest derived from the SQL and referenced file metadata gives a stable load ID; resume rejects a changed source and a MySQL advisory lock prevents concurrent runs of the same ID. Completed tables and content files are skipped on resume; an incomplete SQL table is replayed through its idempotent upserts. The admin Monitoring page can start/resume and track the configured local dataset by setting `COURSE_GENERATOR_DIR` in `.env`. Apply the initial schema with `python -m alembic -c alembic.ini upgrade head` after recreating the empty databases.
+
+`GET /admin/monitoring/reconciliation` is a read-only simulation comparing article content references from DBMS1/DBMS2, HDFS `/articles`, and stored checksum metadata. It reports missing files, unreferenced HDFS files, mismatched checksums, and files without a checksum record. Missing or changed files are not automatically overwritten. An orphan can only be removed through `POST /admin/monitoring/reconciliation/orphans/delete` with its exact path and `{"confirm":true}`; the endpoint rechecks the reference before deleting that one file and its checksum entry. No volume is removed.
+
 For FastAPI on the host, use HDFS_CLIENT_MODE=host, NameNode URL http://127.0.0.1:9870, DataNode hosts 127.0.0.1, and published ports 19864/19865. For FastAPI inside the same Compose network, use HDFS_CLIENT_MODE=compose, HDFS_WEBHDFS_URL=http://namenode:9870, DataNode hosts datanode1/datanode2, and internal DataNode port 9864. Do not use localhost for container-to-container HDFS traffic.
 
 ## API
@@ -69,7 +73,7 @@ All catalogue endpoints require a login. Writes and derived rebuilds require `AD
 | Article content | `POST /articles/{aid}/contents/{text\|image\|video}`, `GET /articles/{aid}/contents/{filename}` |
 | Reads | `GET/POST /reads`, `PUT /catalog/users/{uid}/reads/{read_id}`, `GET /catalog/users/{uid}/reads` |
 | Derived data | `POST /admin/derived/be-read/rebuild`, `GET /be-read`, `POST /admin/derived/popular-rank/rebuild`, `GET /popular-rank/{daily\|weekly\|monthly}` |
-| Health and monitoring | `GET /health`, `/health/ready`, `/health/hdfs`; `GET /admin/monitoring/databases`, `/hdfs`, `/databases/standby` |
+| Health and monitoring | `GET /health`, `/health/ready`, `/health/hdfs`; `GET /admin/monitoring/databases`, `/hdfs`, `/databases/standby`, `/reconciliation`; `POST /admin/monitoring/reconciliation/orphans/delete`; `GET/POST /admin/monitoring/loader`, `/loader/resume` |
 | Advanced administration | See below |
 
 List endpoints accept `offset` and `limit` (maximum 100). Article uploads accept one file per request and are bounded by `ARTICLE_CONTENT_MAX_BYTES` (128 MiB by default). HDFS stores content under `/articles/article{aid}/...`; MySQL stores filenames, not file bytes.
@@ -90,13 +94,15 @@ These are local coursework mechanisms, not production-grade failover or orchestr
 
 infra/mysql configures one MySQL 8.4 replica for each primary with GTID replication. Fresh standby initialization imports the source database and configures replication before setting read_only and super_read_only; GET_SOURCE_PUBLIC_KEY=1 enables caching_sha2_password key retrieval. The init scripts are executable. Start with ./dev.sh standby. GET /admin/monitoring/databases/standby reports replication status and lag. Promotion requires reviewing the report and explicitly posting {"confirm":true} to /admin/monitoring/databases/{DBMS1|DBMS2}/standby/promote. The API checks replication and table digests, fences the primary, then makes the standby writable. It does not update .env or reroute the API: update the matching host/port and restart FastAPI before writes. If promotion fails after fencing, the primary remains fenced for operator recovery. No automatic failover or failback is implemented.
 
+The Monitoring page and standby status endpoint report automatic failover as blocked: this local Compose topology has no independent quorum or fencing witness that can prove the old primary is stopped or isolated. Automatic promotion is therefore intentionally unavailable to avoid split-brain; use only the explicit controlled promotion after reviewing replication status.
+
 ### DBMS expansion and retirement
 
 `./dev.sh dbms3` starts the fixed DBMS3 Compose profile. Configure its credentials in `.env`; `POST /admin/monitoring/databases/expand` validates a distinct writable endpoint, copies and verifies Science articles and Be-Read, and registers it as an additional Science replica. Required User, Read, and Technology placements remain on DBMS1/DBMS2. `POST /admin/monitoring/databases/DBMS3/retire` with `{"dry_run":true}` simulates retirement; `false` retires the registry entry only after replica verification. It never removes server data or a volume. DBMS1/DBMS2 retirement is refused. Expansion does not rebalance other fragments.
 
 ### Inter-data-center copy
 
-infra/compose.dc2.yaml defines a separately configured destination. Start it with docker compose --project-name dc2 --env-file .env -f infra/compose.dc2.yaml up -d --wait. Configure DC2_* in .env. POST /admin/migrations/interdc starts or resumes a bounded copy of assigned MySQL fragments and /articles HDFS files; poll GET /admin/migrations/interdc or GET /admin/migrations/interdc/{operation_id}. Progress, errors, lease, and source/destination identifiers are stored in DBMS1's migration_operations table. A unique active-operation slot plus an expiring database lease prevents concurrent workers from claiming the same migration; retrying after a worker/app restart resumes the idempotent copy. It verifies row counts and SHA-256, preserves the source, and does not change routing. No live cutover or automatic source deletion is implemented.
+infra/compose.dc2.yaml defines a separately configured destination. Start it with docker compose --project-name dc2 --env-file .env -f infra/compose.dc2.yaml up -d --wait. Configure DC2_* in .env. POST /admin/migrations/interdc starts or resumes a bounded copy of assigned MySQL fragments, the global user UID registry, and /articles HDFS files; poll GET /admin/migrations/interdc or GET /admin/migrations/interdc/{operation_id}. Progress, errors, lease, and source/destination identifiers are stored in DBMS1's migration_operations table. A unique active-operation slot plus an expiring database lease prevents concurrent workers from claiming the same migration; retrying after a worker/app restart resumes the idempotent copy. It verifies row counts and SHA-256, preserves the source, and does not change routing. No live cutover or automatic source deletion is implemented.
 
 ## Database-only reset
 
@@ -125,7 +131,7 @@ backend/
 ├── api/                 # HTTP routers, auth dependencies, errors, audit
 ├── core/                # settings and domain errors
 ├── db/                  # connections, course models, placement, repositories
-├── migrations/          # one initial schema revision
+├── migrations/          # single initial schema migration for fresh databases
 ├── schemas/              # request and response models
 ├── services/             # catalogue, bulk load, monitoring and operations
 ├── storage/              # WebHDFS client

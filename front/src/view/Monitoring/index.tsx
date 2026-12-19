@@ -35,7 +35,7 @@ import { useToast } from "~/contexts/Toast";
 import { errorMessage } from "~/helpers/Errors";
 import { formatBytes, formatDateTime, formatDuration, formatNumber, ratio } from "~/helpers/Format";
 import { FRAGMENT_LABELS } from "~/helpers/Placement";
-import type { DbmsRetirement, DbmsSnapshot, Fragment, StandbyStatus } from "~/types/api";
+import type { BulkLoadStatus, DbmsRetirement, DbmsSnapshot, Fragment, StandbyStatus } from "~/types/api";
 
 const RATE_KEYS = [
   { key: "Questions", label: "Queries/s" },
@@ -160,8 +160,56 @@ function StandbyCard({ status, onPromote }: { status: StandbyStatus; onPromote: 
           </Button>
         </>
       )}
+      {status.automatic_failover ? <Callout tone="warning">Automatic failover blocked: {status.automatic_failover.reason}</Callout> : null}
     </div>
   );
+}
+
+function ReconciliationCard() {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const report = useQuery({ queryKey: queryKeys.reconciliation, queryFn: MonitoringApi.reconciliation, enabled: false });
+  const [orphan, setOrphan] = useState<string | null>(null);
+  const reconcile = useMutation({ mutationFn: MonitoringApi.reconciliation, onSuccess: (value) => queryClient.setQueryData(queryKeys.reconciliation, value), onError: (error) => toast.error("Reconciliation failed", errorMessage(error)) });
+  const repair = useMutation({
+    mutationFn: (path: string) => MonitoringApi.deleteOrphan(path),
+    onSuccess: async () => {
+      setOrphan(null);
+      await queryClient.invalidateQueries({ queryKey: queryKeys.reconciliation });
+      toast.success("Orphan removed", "Only the confirmed HDFS file and its checksum record were removed.");
+    },
+    onError: (error) => toast.error("Repair refused", errorMessage(error)),
+  });
+  const value = report.data;
+  const list = (title: string, items: string[], canDelete = false) => (
+    <section>
+      <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">{title} · {items.length}</h4>
+      {items.length ? <ul className="mt-2 max-h-32 space-y-1 overflow-auto">{items.slice(0, 20).map((path) => <li key={path} className="flex items-center gap-2 text-xs"><code className="min-w-0 flex-1 truncate">{path}</code>{canDelete ? <Button size="sm" variant="secondary" onClick={() => setOrphan(path)}>Delete…</Button> : null}</li>)}</ul> : <p className="mt-1 text-xs text-slate-400">None</p>}
+      {items.length > 20 ? <p className="mt-1 text-xs text-slate-400">Showing 20 of {items.length}</p> : null}
+    </section>
+  );
+  return (
+    <>
+      <Card>
+        <CardHeader title="MySQL–HDFS reconciliation" description="Read-only comparison; repairs are selected and confirmed one path at a time." icon={<HardDrive className="h-4 w-4" />} actions={<Button size="sm" loading={reconcile.isPending} onClick={() => reconcile.mutate()}>Run simulation</Button>} />
+        <CardBody className="space-y-4">
+          {report.isError ? <ErrorState error={report.error} /> : null}
+          {value ? <><p className="text-xs text-slate-500">{value.note} References: {formatNumber(value.references)} · HDFS files: {formatNumber(value.hdfs_files)}</p><div className="grid gap-4 md:grid-cols-2">{list("Missing files", value.missing)}{list("Unreferenced files", value.unreferenced, true)}{list("Checksum mismatches", value.checksum_mismatches)}{list("Without checksum record", value.without_checksum_record)}</div></> : <p className="text-sm text-slate-500">Run a simulation to inspect current references and HDFS inventory.</p>}
+        </CardBody>
+      </Card>
+      <ConfirmDialog open={orphan !== null} title="Delete this unreferenced HDFS file?" confirmLabel="Delete this file" loading={repair.isPending} message={<span>This exact path will be checked again and deleted only if still unreferenced: <code className="break-all">{orphan}</code>. No volume is affected.</span>} onConfirm={() => orphan && repair.mutate(orphan)} onClose={() => setOrphan(null)} />
+    </>
+  );
+}
+
+function CourseLoadCard() {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const load = useQuery({ queryKey: queryKeys.courseLoad, queryFn: MonitoringApi.loadStatus, refetchInterval: (query) => query.state.data && ["queued", "running"].includes(query.state.data.status) ? MONITORING_REFRESH_INTERVAL : false });
+  const resume = useMutation({ mutationFn: MonitoringApi.resumeLoad, onSuccess: (state) => queryClient.setQueryData(queryKeys.courseLoad, state), onError: (error) => toast.error("Dataset load refused", errorMessage(error)) });
+  const state = load.data as BulkLoadStatus | undefined;
+  const running = state?.status === "queued" || state?.status === "running";
+  return <Card><CardHeader title="Course dataset load" description="Resumes from the last persisted table or verified HDFS file checkpoint." icon={<Database className="h-4 w-4" />} actions={<Button size="sm" loading={resume.isPending} disabled={!state?.configured || running} onClick={() => resume.mutate()}>{state?.status === "failed" ? "Resume load" : "Start load"}</Button>} /><CardBody className="space-y-3">{load.isError ? <ErrorState error={load.error} /> : null}{state?.configured === false ? <Callout tone="warning">{state.reason}</Callout> : <><div className="flex items-center gap-2"><Badge tone={state?.status === "completed" ? "green" : state?.status === "failed" ? "red" : running ? "blue" : "slate"} dot>{state?.status ?? "Loading status"}</Badge><span className="text-sm text-slate-600">{state?.checkpoint.stage ?? "No checkpoint yet"}</span></div>{state?.error_type ? <Callout tone="danger">Last attempt stopped with {state.error_type}. Resume retries unfinished work.</Callout> : null}<p className="break-all text-xs text-slate-400">Load ID: {state?.load_id ?? "—"}</p></>}</CardBody></Card>;
 }
 
 function ExpansionCard() {
@@ -335,6 +383,11 @@ export default function Monitoring() {
 
       <div className="mt-6">
         <HdfsCard />
+      </div>
+
+      <div className="mt-6 grid gap-6 xl:grid-cols-2">
+        <ReconciliationCard />
+        <CourseLoadCard />
       </div>
 
       <ConfirmDialog

@@ -1,9 +1,26 @@
+# ===========================================================================
+#
+# ████████╗███████╗██╗███╗   ██╗ ██████╗ ██╗  ██╗██╗   ██╗ █████╗
+# ╚══██╔══╝██╔════╝██║████╗  ██║██╔════╝ ██║  ██║██║   ██║██╔══██╗
+#    ██║   ███████╗██║██╔██╗ ██║██║  ███╗███████║██║   ██║███████║
+#    ██║   ╚════██║██║██║╚██╗██║██║   ██║██╔══██║██║   ██║██╔══██║
+#    ██║   ███████║██║██║ ╚████║╚██████╔╝██║  ██║╚██████╔╝██║  ██║
+#    ╚═╝   ╚══════╝╚═╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝
+#
+# File        : derived.py
+# Project     : Distributed-Data-Center
+# Author      : Nicolas Dumetz
+#
+# Created     : Saturday December 19 2026
+#
+# ===========================================================================
+
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import select
 from backend.api.dependencies import getCurrentUser, requireRoles
 from backend.core.errors import InvalidRequest, ResourceNotFound, ServiceUnavailable
 from backend.db.connection import openSession
-from backend.db.course_models import BeRead
+from backend.db.course_models import Article, BeRead
 from backend.db.sharding import beReadFragments
 from backend.schemas.common import BeReadPage
 from backend.schemas.course import BeReadResponse
@@ -32,12 +49,12 @@ def listBeReadRoute(offset: int = Query(0, ge=0, le=10000), limit: int = Query(2
         fragments = beReadFragments(category)
         for index, fragment in enumerate(fragments):
             with openSession(fragment) as session:
-                query = select(BeRead)
+                query = select(BeRead).join(Article, Article.aid == BeRead.aid).where(Article.category == category)
                 if aid:
                     query = query.where(BeRead.aid == aid)
                 if index == 0:
                     rows.extend(session.scalars(query.order_by(BeRead.aid).limit(offset + limit)).all())
-                aid_query = select(BeRead.aid)
+                aid_query = select(BeRead.aid).join(Article, Article.aid == BeRead.aid).where(Article.category == category)
                 if aid:
                     aid_query = aid_query.where(BeRead.aid == aid)
                 fragment_aids[(category, fragment)] = set(session.scalars(aid_query))

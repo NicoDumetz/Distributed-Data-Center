@@ -52,6 +52,22 @@ class AuditLog(Base):
     event_at: Mapped[datetime] = mapped_column(mysql.DATETIME(fsp=6), nullable=False, server_default=func.current_timestamp(6))
 
 
+class UserUidRegistry(Base):
+    __tablename__ = "user_uid_registry"
+    __table_args__ = {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"}
+
+    uid: Mapped[str] = mapped_column(String(128), primary_key=True)
+    region: Mapped[str] = mapped_column(String(16), nullable=False)
+
+
+class UserUidSequence(Base):
+    __tablename__ = "user_uid_sequence"
+    __table_args__ = {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"}
+
+    id: Mapped[int] = mapped_column(mysql.TINYINT(unsigned=True), primary_key=True)
+    last_numeric_uid: Mapped[int] = mapped_column(BigInteger().with_variant(mysql.BIGINT(unsigned=True), "mysql"), nullable=False)
+
+
 class MigrationOperation(Base):
     __tablename__ = "migration_operations"
     __table_args__ = (UniqueConstraint("active_slot", name="uq_migration_operations_active_slot"), {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"})
@@ -81,4 +97,18 @@ class HdfsContentChecksum(Base):
     file_length: Mapped[int] = mapped_column(mysql.BIGINT(unsigned=True), nullable=False)
     hdfs_checksum_algorithm: Mapped[str] = mapped_column(String(128), nullable=False)
     hdfs_checksum_bytes: Mapped[str] = mapped_column(String(256), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(mysql.DATETIME(fsp=6), nullable=False, server_default=func.current_timestamp(6), onupdate=func.current_timestamp(6))
+
+
+class BulkLoadOperation(Base):
+    __tablename__ = "bulk_load_operations"
+    __table_args__ = {"mysql_engine": "InnoDB", "mysql_charset": "utf8mb4"}
+
+    load_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source_manifest: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    checkpoint: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False)
+    report: Mapped[dict[str, object] | None] = mapped_column(JSON)
+    error_type: Mapped[str | None] = mapped_column(String(128))
+    started_at: Mapped[datetime] = mapped_column(mysql.DATETIME(fsp=6), nullable=False, server_default=func.current_timestamp(6))
     updated_at: Mapped[datetime] = mapped_column(mysql.DATETIME(fsp=6), nullable=False, server_default=func.current_timestamp(6), onupdate=func.current_timestamp(6))

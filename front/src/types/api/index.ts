@@ -254,6 +254,30 @@ export interface StandbyStatus {
   observed_at: string;
   source: string;
   error_type?: string;
+  automatic_failover?: { state: "blocked" | "available"; reason: string };
+}
+
+export interface ReconciliationReport {
+  mode: "simulation";
+  references: number;
+  hdfs_files: number;
+  missing: string[];
+  unreferenced: string[];
+  checksum_mismatches: string[];
+  without_checksum_record: string[];
+  repairable_actions: string[];
+  note: string;
+}
+
+export interface BulkLoadStatus {
+  configured: boolean;
+  load_id?: string | null;
+  status: "blocked" | "not_started" | "queued" | "running" | "completed" | "failed";
+  reason?: string;
+  checkpoint: { stage?: string; completed_tables?: string[]; completed_content?: string[] };
+  report?: Record<string, unknown> | null;
+  error_type?: string | null;
+  updated_at?: string;
 }
 
 export interface StandbyPromotion {

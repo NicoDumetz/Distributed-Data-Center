@@ -1,8 +1,19 @@
-"""Create the course data-center schema on both MySQL fragments.
-
-Revision ID: 0001_initial_schema
-Revises:
-"""
+# ===========================================================================
+#
+# ████████╗███████╗██╗███╗   ██╗ ██████╗ ██╗  ██╗██╗   ██╗ █████╗
+# ╚══██╔══╝██╔════╝██║████╗  ██║██╔════╝ ██║  ██║██║   ██║██╔══██╗
+#    ██║   ███████╗██║██╔██╗ ██║██║  ███╗███████║██║   ██║███████║
+#    ██║   ╚════██║██║██║╚██╗██║██║   ██║██╔══██║██║   ██║██╔══██║
+#    ██║   ███████║██║██║ ╚████║╚██████╔╝██║  ██║╚██████╔╝██║  ██║
+#    ╚═╝   ╚══════╝╚═╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝
+#
+# File        : 0001_initial_schema.py
+# Project     : Distributed-Data-Center
+# Author      : Nicolas Dumetz
+#
+# Created     : Saturday December 19 2026
+#
+# ===========================================================================
 
 from alembic import op
 import sqlalchemy as sa
@@ -31,6 +42,9 @@ def upgrade() -> None:
     if isGlobalDbms():
         createAccountTables()
         createRegistry()
+        createPersistentOperations()
+        createUserUidRegistry()
+        createBulkLoadOperations()
 
 
 def createUsers() -> None:
@@ -73,8 +87,31 @@ def createRegistry() -> None:
     op.create_table("database_registry", sa.Column("dbms_id", sa.String(32), nullable=False), sa.Column("hostname", sa.String(255), nullable=False), sa.Column("port", sa.Integer(), nullable=False), sa.Column("role", sa.String(32), nullable=False), sa.Column("state", sa.String(32), nullable=False), sa.Column("registered_at", mysql.DATETIME(fsp=6), server_default=sa.text("CURRENT_TIMESTAMP(6)"), nullable=False), sa.Column("updated_at", mysql.DATETIME(fsp=6), server_default=sa.text("CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"), nullable=False), sa.PrimaryKeyConstraint("dbms_id"), **TABLE_OPTIONS)
 
 
+def createPersistentOperations() -> None:
+    op.create_table("migration_operations", sa.Column("operation_id", sa.String(36), nullable=False), sa.Column("source_data_center", sa.String(64), nullable=False), sa.Column("destination_data_center", sa.String(64), nullable=False), sa.Column("status", sa.String(16), nullable=False), sa.Column("stage", sa.String(255), nullable=False), sa.Column("progress", mysql.JSON(), nullable=False), sa.Column("active_slot", sa.Integer()), sa.Column("lease_owner", sa.String(36)), sa.Column("lease_until", mysql.DATETIME(fsp=6)), sa.Column("started_at", mysql.DATETIME(fsp=6), server_default=sa.text("CURRENT_TIMESTAMP(6)"), nullable=False), sa.Column("updated_at", mysql.DATETIME(fsp=6), server_default=sa.text("CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"), nullable=False), sa.Column("completed_at", mysql.DATETIME(fsp=6)), sa.Column("error_type", sa.String(128)), sa.Column("error_message", sa.String(512)), sa.PrimaryKeyConstraint("operation_id"), sa.UniqueConstraint("active_slot", name="uq_migration_operations_active_slot"), **TABLE_OPTIONS)
+    op.create_index("ix_migration_operations_status", "migration_operations", ["status"])
+    op.create_table("hdfs_content_checksums", sa.Column("hdfs_path", sa.String(768), nullable=False), sa.Column("source_sha256", sa.String(64), nullable=False), sa.Column("file_length", mysql.BIGINT(unsigned=True), nullable=False), sa.Column("hdfs_checksum_algorithm", sa.String(128), nullable=False), sa.Column("hdfs_checksum_bytes", sa.String(256), nullable=False), sa.Column("updated_at", mysql.DATETIME(fsp=6), server_default=sa.text("CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"), nullable=False), sa.PrimaryKeyConstraint("hdfs_path"), **TABLE_OPTIONS)
+
+
+def createUserUidRegistry() -> None:
+    op.create_table("user_uid_registry", sa.Column("uid", sa.String(128), nullable=False), sa.Column("region", sa.String(16), nullable=False), sa.PrimaryKeyConstraint("uid"), **TABLE_OPTIONS)
+    op.create_table("user_uid_sequence", sa.Column("id", mysql.TINYINT(unsigned=True), nullable=False), sa.Column("last_numeric_uid", mysql.BIGINT(unsigned=True), nullable=False), sa.PrimaryKeyConstraint("id"), **TABLE_OPTIONS)
+    sequence_table = sa.table("user_uid_sequence", sa.column("id", mysql.TINYINT(unsigned=True)), sa.column("last_numeric_uid", mysql.BIGINT(unsigned=True)))
+    op.bulk_insert(sequence_table, [{"id": 1, "last_numeric_uid": 0}])
+
+
+def createBulkLoadOperations() -> None:
+    op.create_table("bulk_load_operations", sa.Column("load_id", sa.String(64), nullable=False), sa.Column("source_manifest", sa.String(64), nullable=False), sa.Column("status", sa.String(16), nullable=False), sa.Column("checkpoint", mysql.JSON(), nullable=False), sa.Column("report", mysql.JSON()), sa.Column("error_type", sa.String(128)), sa.Column("started_at", mysql.DATETIME(fsp=6), server_default=sa.text("CURRENT_TIMESTAMP(6)"), nullable=False), sa.Column("updated_at", mysql.DATETIME(fsp=6), server_default=sa.text("CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)"), nullable=False), sa.PrimaryKeyConstraint("load_id"), **TABLE_OPTIONS)
+
+
 def downgrade() -> None:
     if isGlobalDbms():
+        op.drop_table("bulk_load_operations")
+        op.drop_table("user_uid_sequence")
+        op.drop_table("user_uid_registry")
+        op.drop_table("hdfs_content_checksums")
+        op.drop_index("ix_migration_operations_status", table_name="migration_operations")
+        op.drop_table("migration_operations")
         op.drop_table("database_registry")
         op.drop_table("audit_logs")
         op.drop_table("accounts")

@@ -30,6 +30,11 @@ class StandbyPromoteRequest(BaseModel):
     confirm: bool = Field(default=False, description="Must be true to permit a controlled primary fence and standby promotion.")
 
 
+class OrphanRepairRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=768, examples=["/articles/article123/image.jpg"])
+    confirm: bool = Field(default=False, description="Explicitly authorize deletion of this single path after it is rechecked as unreferenced.")
+
+
 class DataNodeInfo(BaseModel):
     name: str
     address: str

@@ -16,19 +16,43 @@
 # ===========================================================================
 
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, Request
+import logging
+import os
+import hashlib
+from pathlib import Path
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from backend.api.audit_middleware import hashAuditTarget
 from backend.api.dependencies import requireRoles
 from backend.core.errors import InvalidRequest
-from backend.schemas.operations import DbmsRetireRequest, StandbyPromoteRequest
+from backend.schemas.operations import DbmsRetireRequest, OrphanRepairRequest, StandbyPromoteRequest
 from backend.services.database_monitor import collectDatabaseMonitoring
 from backend.services.dbms_admin import expandConfiguredDbms, listRegisteredDbms, retireConfiguredDbms
 from backend.services.standby import promoteStandby, replicaStatus
+from backend.services.reconciliation import deleteConfirmedOrphan, inspectReconciliation
+from backend.db.repositories.bulk_loads import latestLoadStatus, loadStatus, saveLoadState
+from backend.services.bulk_loader import loadGeneratedDataset, loadIdentity
 from backend.db.sharding import DatabaseFragment
 from backend.services.audit import recordAudit
 from backend.storage import storage
 
 router = APIRouter(prefix="/admin/monitoring", tags=["admin"], dependencies=[Depends(requireRoles("ADMIN"))])
+logger = logging.getLogger(__name__)
+
+
+def runConfiguredLoad(path: Path, load_id: str) -> None:
+    try:
+        loadGeneratedDataset(path, load_id=load_id)
+    except Exception:
+        logger.exception("Configured course data load failed")
+
+
+def configuredLoadIdentity() -> tuple[Path, str, str]:
+    configured = os.getenv("COURSE_GENERATOR_DIR", "").strip()
+    if not configured:
+        raise InvalidRequest("Set COURSE_GENERATOR_DIR to the local generator output directory")
+    path = Path(configured).expanduser().resolve()
+    load_id, manifest = loadIdentity(path)
+    return path, load_id, manifest
 
 
 @router.get("/databases", summary="Inspect DBMS health, managed fragments, table estimates and workload")
@@ -83,3 +107,41 @@ def hdfsMonitoringRoute() -> dict[str, object]:
         return {"status": "ok", "source": "NameNode JMX", "observed_at": observed_at, "metrics": storage.nameNodeMetrics()}
     except Exception as error:
         return {"status": "unavailable", "source": "NameNode JMX", "observed_at": observed_at, "metrics": None, "error_type": type(error).__name__}
+
+
+@router.get("/reconciliation", summary="Simulate a global MySQL and HDFS content reconciliation", description="Compares article references in DBMS1 and DBMS2 with the HDFS /articles inventory and trusted checksum records. This endpoint is read-only; repairs must name one path and explicitly confirm it.")
+def reconciliationRoute() -> dict[str, object]:
+    return inspectReconciliation()
+
+
+@router.post("/reconciliation/orphans/delete", summary="Delete one explicitly confirmed unreferenced HDFS file", description="Rechecks that this exact path is still unreferenced before deletion. No other path or volume is touched.")
+def deleteOrphanRoute(payload: OrphanRepairRequest, request: Request) -> dict[str, object]:
+    request.state.audit_target_id = hashAuditTarget(payload.path)
+    request.state.audit_details = {"operation": "hdfs.reconciliation.delete_orphan", "result": "confirmed" if payload.confirm else "refused"}
+    return deleteConfirmedOrphan(payload.path, payload.confirm)
+
+
+@router.get("/loader", summary="Read course dataset load checkpoint")
+def courseLoadStatusRoute() -> dict[str, object]:
+    configured = os.getenv("COURSE_GENERATOR_DIR", "").strip()
+    if not configured:
+        return {"configured": False, "status": "blocked", "reason": "Set COURSE_GENERATOR_DIR to enable course dataset loading."}
+    state = latestLoadStatus()
+    source_key = hashlib.sha256(str(Path(configured).expanduser().resolve()).encode()).hexdigest()
+    if state and state["checkpoint"].get("source_key") != source_key:
+        state = None
+    return {"configured": True, **(state or {"load_id": None, "status": "not_started", "checkpoint": {"stage": "not started"}, "report": None, "error_type": None})}
+
+
+@router.post("/loader/resume", status_code=202, summary="Start or resume the configured course dataset load")
+def resumeCourseLoadRoute(background_tasks: BackgroundTasks, request: Request) -> dict[str, object]:
+    path, load_id, manifest = configuredLoadIdentity()
+    current = loadStatus(load_id)
+    if not current or current["status"] not in {"queued", "running"}:
+        checkpoint = dict(current["checkpoint"]) if current else {"completed_tables": [], "completed_content": [], "stage": "queued"}
+        checkpoint["source_key"] = hashlib.sha256(str(path).encode()).hexdigest()
+        saveLoadState(load_id, manifest, checkpoint, "queued")
+    background_tasks.add_task(runConfiguredLoad, path, load_id)
+    request.state.audit_target_id = hashAuditTarget(load_id)
+    request.state.audit_details = {"operation": "course.load.resume", "result": "queued"}
+    return loadStatus(load_id) or {"load_id": load_id, "status": "queued", "checkpoint": checkpoint}

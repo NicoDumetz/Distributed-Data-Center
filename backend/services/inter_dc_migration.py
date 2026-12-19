@@ -31,7 +31,7 @@ from backend.core.errors import InvalidRequest, ResourceNotFound, ServiceUnavail
 from backend.core.config import loadSettings
 from backend.db.connection import getDestinationEngine, getEngine, openGlobalSession
 from backend.db.course_models import Article, BeRead, DatabaseRegistry, PopularRank, Read, User
-from backend.db.models import Account, AuditLog, MigrationOperation
+from backend.db.models import Account, AuditLog, MigrationOperation, UserUidRegistry, UserUidSequence
 from backend.db.sharding import DatabaseFragment
 from backend.db.upserts import updateOnDuplicate
 from backend.storage import storage
@@ -182,7 +182,7 @@ def serverUuid(engine) -> str:
 def createDestinationSchema() -> None:
     for fragment in DatabaseFragment:
         engine = getDestinationEngine(fragment)
-        models = COURSE_MODELS + ((Account, AuditLog, DatabaseRegistry) if fragment is DatabaseFragment.DBMS1 else ())
+        models = COURSE_MODELS + ((Account, AuditLog, DatabaseRegistry, UserUidRegistry, UserUidSequence) if fragment is DatabaseFragment.DBMS1 else ())
         for model in models:
             model.__table__.create(engine, checkfirst=True)
 
@@ -203,6 +203,8 @@ def migrationPlan() -> list[tuple]:
         (DatabaseFragment.DBMS2, DatabaseFragment.DBMS2, PopularRank, PopularRank.temporal_granularity.in_(("weekly", "monthly"))),
         (DatabaseFragment.DBMS1, DatabaseFragment.DBMS1, Account, None),
         (DatabaseFragment.DBMS1, DatabaseFragment.DBMS1, AuditLog, None),
+        (DatabaseFragment.DBMS1, DatabaseFragment.DBMS1, UserUidRegistry, None),
+        (DatabaseFragment.DBMS1, DatabaseFragment.DBMS1, UserUidSequence, None),
     ]
 
 
@@ -241,7 +243,8 @@ def transferTable(source_fragment: DatabaseFragment, destination_fragment: Datab
 def writeBatch(engine, table, batch: list[dict[str, object]]) -> int:
     with engine.begin() as connection:
         statement = insert(table).values(batch)
-        keys = [column.key for column in table.columns if column not in table.primary_key.columns]
+        primary_keys = set(table.primary_key.columns.keys())
+        keys = [column.key for column in table.columns if column.key not in primary_keys]
         connection.execute(updateOnDuplicate(statement, table, keys))
     return len(batch)
 

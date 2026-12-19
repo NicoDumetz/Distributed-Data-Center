@@ -162,7 +162,11 @@ class WebHdfsStorage:
             return None
 
     def listFiles(self, root: str) -> set[str]:
-        pending, files = [root], set()
+        return set(self.listFilesWithStatus(root))
+
+    def listFilesWithStatus(self, root: str) -> dict[str, dict[str, object]]:
+        pending = [root]
+        inventory: dict[str, dict[str, object]] = {}
         while pending:
             path = pending.pop()
             try:
@@ -175,8 +179,8 @@ class WebHdfsStorage:
                 if item.get("type") == "DIRECTORY":
                     pending.append(child)
                 else:
-                    files.add(child)
-        return files
+                    inventory[child] = {"length": int(item.get("length", 0)), "modification_time": item.get("modificationTime")}
+        return inventory
 
     def clusterIdentity(self) -> tuple[str | None, str | None]:
         info = self._jmxBean("Hadoop:service=NameNode,name=NameNodeInfo")

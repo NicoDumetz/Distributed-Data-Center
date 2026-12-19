@@ -25,7 +25,8 @@ from sqlalchemy.exc import IntegrityError
 from backend.core.errors import DuplicateResource, InvalidRequest, ResourceNotFound, ServiceUnavailable
 from backend.db.connection import openSession
 from backend.db.course_models import Article, BeRead, PopularRank, Read, User, currentCourseTimestamp
-from backend.db.repositories.course import findArticle, findRead, findUser, listArticles, maxNumericUid, listReads, listUsers
+from backend.db.repositories.course import findArticle, findRead, findUser, listArticles, listReads, listUsers
+from backend.db.repositories.user_uids import releaseUserUid, reserveUserUid
 from backend.db.sharding import DatabaseFragment, articleFragments, beReadFragments, popularRankFragment, readFragment, selectUserFragment
 from backend.db.upserts import updateOnDuplicate
 from backend.schemas.common import Page
@@ -57,34 +58,9 @@ def getCourseUser(uid: str) -> CourseUserResponse:
     raise ResourceNotFound("User not found")
 
 
-UID_ALLOCATION_ATTEMPTS = 5
-
-
 def createCourseUser(payload: CourseUserInput) -> CourseUserResponse:
-    if payload.uid is not None:
-        return insertCourseUser(payload, payload.uid)
-    for _ in range(UID_ALLOCATION_ATTEMPTS):
-        try:
-            return insertCourseUser(payload, nextCourseUid())
-        except DuplicateResource:
-            continue
-    raise ServiceUnavailable("Could not allocate a free uid; retry the request")
-
-
-def nextCourseUid() -> str:
-    highest = 0
-    for fragment in DatabaseFragment:
-        with openSession(fragment) as session:
-            highest = max(highest, maxNumericUid(session))
-    return str(highest + 1)
-
-
-def insertCourseUser(payload: CourseUserInput, uid: str) -> CourseUserResponse:
+    uid = reserveUserUid(payload.uid, payload.region)
     fragment = selectUserFragment(payload.region)
-    for candidate in DatabaseFragment:
-        with openSession(candidate) as session:
-            if findUser(session, uid):
-                raise DuplicateResource("uid already exists")
     try:
         with openSession(fragment) as session, session.begin():
             values = payload.model_dump(exclude={"id", "timestamp", "uid"})
@@ -93,8 +69,11 @@ def insertCourseUser(payload: CourseUserInput, uid: str) -> CourseUserResponse:
             session.flush()
             session.refresh(row)
             return toUserResponse(row)
-    except IntegrityError as error:
-        raise DuplicateResource("uid already exists") from error
+    except Exception as error:
+        releaseUserUid(uid)
+        if isinstance(error, IntegrityError):
+            raise DuplicateResource("uid already exists") from error
+        raise
 
 
 def updateCourseUser(uid: str, payload: CourseUserInput) -> CourseUserResponse:

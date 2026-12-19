@@ -30,6 +30,8 @@ from backend.db.course_models import Article, Read, User
 from backend.db.sharding import DatabaseFragment, articleFragments, readFragment, selectUserFragment
 from backend.db.upserts import updateOnDuplicate
 from backend.db.repositories.hdfs_checksums import getHdfsChecksum, saveHdfsChecksum
+from backend.db.repositories.user_uids import registerImportedUserUid, releaseUserUid
+from backend.db.repositories.bulk_loads import acquireLoadLock, loadStatus, releaseLoadLock, saveLoadState
 from backend.core.config import loadSettings
 from backend.storage import storage
 
@@ -46,10 +48,55 @@ UPDATE_FIELDS = {
 }
 
 
-def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_bytes: int = 128 * 1024 * 1024) -> dict[str, object]:
+def loadIdentity(generator_dir: Path) -> tuple[str, str]:
+    generator_dir = generator_dir.resolve()
+    manifest = hashlib.sha256()
+    for name in ("user.sql", "article.sql", "user_read.sql"):
+        source = generator_dir / name
+        if not source.is_file():
+            raise InvalidRequest(f"Missing generator output: {name}")
+        stat = source.stat()
+        manifest.update(f"{source.name}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
+    for _, row in readGeneratorSql(generator_dir / "article.sql", "article", SQL_TABLES["articles"]["columns"]):
+        root = (generator_dir / "articles" / f"article{row['aid']}").resolve()
+        for name in articleFilenames(row):
+            source = (root / Path(*PurePosixPath(name).parts)).resolve()
+            if not source.is_relative_to(root) or not source.is_file():
+                manifest.update(f"missing:{row['aid']}:{name}\n".encode())
+                continue
+            stat = source.stat()
+            manifest.update(f"{row['aid']}:{name}:{stat.st_size}:{stat.st_mtime_ns}\n".encode())
+    encoded = manifest.hexdigest()
+    return encoded[:64], encoded
+
+
+def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_bytes: int = 128 * 1024 * 1024, load_id: str | None = None) -> dict[str, object]:
     if batch_size < 1 or batch_size > 5000 or max_file_bytes < 1:
         raise InvalidRequest("batch-size must be 1-5000 and max-file-bytes must be positive")
     generator_dir = generator_dir.resolve()
+    automatic_id, manifest = loadIdentity(generator_dir)
+    load_id = load_id or automatic_id
+    if load_id != automatic_id:
+        raise InvalidRequest("Load ID must match the current source dataset identity")
+    lock = acquireLoadLock(load_id)
+    try:
+        existing = loadStatus(load_id)
+        if existing and existing["status"] == "completed":
+            return existing["report"] or {"load_id": load_id, "status": "completed", "checkpoint": existing["checkpoint"]}
+        checkpoint = dict(existing["checkpoint"]) if existing else {"completed_tables": [], "completed_content": [], "stage": "starting"}
+        checkpoint["source_key"] = hashlib.sha256(str(generator_dir).encode()).hexdigest()
+        saveLoadState(load_id, manifest, checkpoint, "running")
+        return runGeneratedDataset(generator_dir, batch_size, max_file_bytes, load_id, manifest, checkpoint)
+    except Exception as error:
+        status = loadStatus(load_id)
+        checkpoint = status["checkpoint"] if status else {"completed_tables": [], "completed_content": [], "stage": "starting"}
+        saveLoadState(load_id, manifest, dict(checkpoint), "failed", error_type=type(error).__name__)
+        raise
+    finally:
+        releaseLoadLock(lock, load_id)
+
+
+def runGeneratedDataset(generator_dir: Path, batch_size: int, max_file_bytes: int, load_id: str, manifest: str, checkpoint: dict[str, object]) -> dict[str, object]:
     storage.waitForSafeModeExit()
     user_regions = loadUserRegionMap(generator_dir / "user.sql")
     report: dict[str, object] = {"rows_read": defaultdict(int), "rows_written": defaultdict(int), "placements": defaultdict(int), "replicated_rows": 0, "rows_skipped": 0, "rows_failed": 0, "files_uploaded": 0, "files_skipped": 0, "files_failed": 0, "content_failures": [], "errors": [], "user_regions": user_regions, "ready_article_aids": set()}
@@ -57,11 +104,20 @@ def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_by
         source = generator_dir / str(config["file"])
         if not source.is_file():
             raise InvalidRequest(f"Missing generator output: {source.name}")
+        if name in checkpoint.get("completed_tables", []):
+            if name == "articles":
+                report["ready_article_aids"].update(row["aid"] for _, row in readGeneratorSql(source, "article", config["columns"]))
+            continue
+        checkpoint["stage"] = f"loading {name}"
+        saveLoadState(load_id, manifest, checkpoint, "running")
+        failures_before = int(report["rows_failed"])
         batch: list[dict[str, object]] = []
         for line_number, source_row in readGeneratorSql(source, str(config["table"]), config["columns"]):
             report["rows_read"][name] += 1
             try:
                 record = normalizeGeneratorRow(name, source_row, user_regions)
+                if name == "users":
+                    registerImportedUserUid(str(record["uid"]), str(record["region"]))
                 batch.append(record)
                 if len(batch) >= batch_size:
                     flushGeneratorBatch(name, batch, config["model"], report)
@@ -72,14 +128,26 @@ def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_by
                     raise InvalidRequest("Generator import stopped after 100 invalid rows") from error
         if batch:
             flushGeneratorBatch(name, batch, config["model"], report)
+        if int(report["rows_failed"]) == failures_before:
+            checkpoint["completed_tables"] = sorted(set(checkpoint.get("completed_tables", [])) | {name})
+            checkpoint["stage"] = f"completed {name}"
+            saveLoadState(load_id, manifest, checkpoint, "running")
         if name == "articles":
-            uploadArticleContents(generator_dir, source, max_file_bytes, report)
+            uploadArticleContents(generator_dir, source, max_file_bytes, report, load_id, manifest, checkpoint)
     report["rows_read"] = dict(report["rows_read"])
     report["rows_written"] = dict(report["rows_written"])
     report["placements"] = dict(report["placements"])
     report.pop("user_regions")
     report.pop("ready_article_aids")
+    report["load_id"], report["status"], report["checkpoint"] = load_id, "completed" if not report["rows_failed"] and not report["files_failed"] else "failed", checkpoint
+    saveLoadState(load_id, manifest, checkpoint, str(report["status"]), summarizeLoadReport(report), "ImportErrors" if report["status"] == "failed" else None)
     return report
+
+
+def summarizeLoadReport(report: dict[str, object]) -> dict[str, object]:
+    summary = {key: report[key] for key in ("load_id", "status", "rows_read", "rows_written", "placements", "replicated_rows", "rows_skipped", "rows_failed", "files_uploaded", "files_skipped", "files_failed")}
+    summary["error_count"] = len(report.get("errors", [])) + len(report.get("content_failures", []))
+    return summary
 
 
 def readGeneratorSql(path: Path, table_name: str, columns: tuple[str, ...]):
@@ -189,6 +257,9 @@ def flushGeneratorBatch(name: str, batch: list[dict[str, object]], model, report
             report["rows_failed"] += len(batch)
             report["errors"].append({"table": name, "fragment": fragment.value, "row_count": len(rows), "state": "FAILED_OR_PARTIAL", "error": type(error).__name__})
             logger.exception("Generator batch write failed for %s on %s", name, fragment.value)
+            if name == "users":
+                for row in batch:
+                    releaseUserUid(str(row["uid"]))
             batch.clear()
             return
         report["placements"][fragment.value] += len(rows)
@@ -215,7 +286,8 @@ def userRegionFor(report: dict[str, object], uid: str) -> str:
     return str(regions[uid])
 
 
-def uploadArticleContents(generator_dir: Path, source: Path, max_file_bytes: int, report: dict[str, object]) -> None:
+def uploadArticleContents(generator_dir: Path, source: Path, max_file_bytes: int, report: dict[str, object], load_id: str, manifest: str, checkpoint: dict[str, object]) -> None:
+    completed = set(checkpoint.get("completed_content", []))
     for line_number, row in readGeneratorSql(source, "article", SQL_TABLES["articles"]["columns"]):
         names = articleFilenames(row)
         if row["aid"] not in report["ready_article_aids"]:
@@ -223,9 +295,17 @@ def uploadArticleContents(generator_dir: Path, source: Path, max_file_bytes: int
             report["content_failures"].append({"line": line_number, "aid": row.get("aid"), "sql_state": "FAILED_OR_PARTIAL", "hdfs_state": "NOT_STARTED"})
             continue
         for name in names:
+            content_path = f"/articles/article{row['aid']}/{PurePosixPath(name).as_posix()}"
+            if content_path in completed:
+                report["files_skipped"] += 1
+                continue
             try:
                 state = uploadArticleFile(generator_dir, row["aid"], name, max_file_bytes)
                 report["files_uploaded" if state == "UPLOADED" else "files_skipped"] += 1
+                completed.add(content_path)
+                checkpoint["completed_content"] = sorted(completed)
+                checkpoint["stage"] = f"verified {len(completed)} HDFS files"
+                saveLoadState(load_id, manifest, checkpoint, "running")
             except Exception as error:
                 report["files_failed"] += 1
                 report["content_failures"].append({"line": line_number, "aid": row.get("aid"), "filename": name, "sql_state": "WRITTEN_OR_PARTIAL", "hdfs_state": "FAILED", "error": type(error).__name__})

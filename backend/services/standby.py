@@ -50,10 +50,12 @@ def replicaStatus(fragment: DatabaseFragment) -> dict[str, object]:
         with engine.connect() as connection:
             replica = connection.execute(text("SHOW REPLICA STATUS")).mappings().first()
             read_only = bool(connection.scalar(text("SELECT @@global.read_only")))
-        return {"dbms_id": fragment.value, "status": "configured" if replica else "not_configured", "source_host": replica.get("Source_Host") if replica else None, "io_running": replica.get("Replica_IO_Running") if replica else None, "sql_running": replica.get("Replica_SQL_Running") if replica else None, "seconds_behind_source": replica.get("Seconds_Behind_Source") if replica else None, "read_only": read_only, "last_io_error": bool(replica.get("Last_IO_Error")) if replica else None, "last_sql_error": bool(replica.get("Last_SQL_Error")) if replica else None, "observed_at": observed_at, "source": "MySQL SHOW REPLICA STATUS"}
+        state = {"dbms_id": fragment.value, "status": "configured" if replica else "not_configured", "source_host": replica.get("Source_Host") if replica else None, "io_running": replica.get("Replica_IO_Running") if replica else None, "sql_running": replica.get("Replica_SQL_Running") if replica else None, "seconds_behind_source": replica.get("Seconds_Behind_Source") if replica else None, "read_only": read_only, "last_io_error": bool(replica.get("Last_IO_Error")) if replica else None, "last_sql_error": bool(replica.get("Last_SQL_Error")) if replica else None, "observed_at": observed_at, "source": "MySQL SHOW REPLICA STATUS"}
+        state["automatic_failover"] = {"state": "blocked", "reason": "Compose has no independent quorum or fencing witness to prove the old primary is stopped or isolated. Automatic promotion could create split-brain; use the reviewed controlled promotion."}
+        return state
     except Exception as error:
         logger.warning("Standby status unavailable for %s: %s", fragment.value, type(error).__name__)
-        return {"dbms_id": fragment.value, "status": "unavailable", "read_only": None, "observed_at": observed_at, "source": "MySQL SHOW REPLICA STATUS", "error_type": type(error).__name__}
+        return {"dbms_id": fragment.value, "status": "unavailable", "read_only": None, "observed_at": observed_at, "source": "MySQL SHOW REPLICA STATUS", "error_type": type(error).__name__, "automatic_failover": {"state": "blocked", "reason": "Primary/standby state cannot be verified, and this Compose topology has no independent fencing witness."}}
 
 
 def mirrorDigest(engine: Engine, fragment: DatabaseFragment) -> dict[str, tuple[int, str]]:

@@ -31,6 +31,8 @@ export const queryKeys = {
   databases: ["monitoring", "databases"] as const,
   hdfs: ["monitoring", "hdfs"] as const,
   standby: ["monitoring", "standby"] as const,
+  reconciliation: ["monitoring", "reconciliation"] as const,
+  courseLoad: ["monitoring", "course-load"] as const,
   migration: ["migration", "interdc"] as const,
   accounts: (query: PageQuery) => ["accounts", "list", query] as const,
   clusterOverview: ["cluster", "overview"] as const,

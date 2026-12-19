@@ -21,6 +21,8 @@ from pathlib import Path
 from pydantic import ValidationError
 from backend.core.errors import DuplicateResource
 from backend.schemas.users import UserCreate
+from backend.db.connection import openGlobalSession
+from backend.db.repositories.users import getUserByUsername
 from backend.services.users import createUser
 
 
@@ -42,6 +44,26 @@ def createAdmin(from_env: bool = False) -> None:
     print(f"Administrator '{username}' created")
 
 
+def ensureAdminFromEnv() -> None:
+    username, password = os.getenv("ADMIN_USERNAME", "").strip(), os.getenv("ADMIN_PASSWORD", "")
+    if not username or not password:
+        raise SystemExit("Set both ADMIN_USERNAME and ADMIN_PASSWORD in .env first")
+    try:
+        UserCreate(username=username, password=password, role="ADMIN")
+    except ValidationError as error:
+        raise SystemExit(f"Invalid admin settings: {error.errors()[0]['msg']}") from error
+    with openGlobalSession() as session:
+        if getUserByUsername(session, username) is not None:
+            print(f"Administrator '{username}' already exists; existing credentials were left unchanged")
+            return
+    try:
+        createUser(UserCreate(username=username, password=password, role="ADMIN"))
+    except DuplicateResource:
+        print(f"Administrator '{username}' already exists; existing credentials were left unchanged")
+        return
+    print(f"Administrator '{username}' created from .env")
+
+
 def main() -> None:
     import argparse
 
@@ -49,6 +71,7 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     admin_parser = commands.add_parser("create-admin", help="Create a technical application administrator")
     admin_parser.add_argument("--from-env", action="store_true", help="Read ADMIN_USERNAME and ADMIN_PASSWORD from .env")
+    commands.add_parser("ensure-admin", help="Create the .env administrator only when the account is missing")
     load_parser = commands.add_parser("load-data", help="Stream the course generator's SQL output and article files into MySQL and HDFS")
     load_parser.add_argument("--generator-dir", type=Path, required=True, help="Directory containing user.sql, article.sql, user_read.sql, and articles/")
     load_parser.add_argument("--batch-size", type=int, default=500)
@@ -56,6 +79,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "create-admin":
         createAdmin(args.from_env)
+    elif args.command == "ensure-admin":
+        ensureAdminFromEnv()
     elif args.command == "load-data":
         from backend.services.bulk_loader import loadGeneratedDataset
 

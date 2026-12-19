@@ -17,7 +17,7 @@
 
 import { UPLOAD_TIMEOUT } from "~/constants/app";
 import { http } from "~/helpers/Api";
-import type { DatabaseMonitoring, DbmsExpansion, DbmsRetirement, Fragment, HdfsMonitoring, StandbyPromotion, StandbyStatus } from "~/types/api";
+import type { BulkLoadStatus, DatabaseMonitoring, DbmsExpansion, DbmsRetirement, Fragment, HdfsMonitoring, ReconciliationReport, StandbyPromotion, StandbyStatus } from "~/types/api";
 
 export class Monitoring {
   static endpoint = "/admin/monitoring";
@@ -34,6 +34,26 @@ export class Monitoring {
 
   static async standby(): Promise<StandbyStatus[]> {
     const { data } = await http.get<StandbyStatus[]>(`${Monitoring.endpoint}/databases/standby`, { trackActivity: false });
+    return data;
+  }
+
+  static async reconciliation(): Promise<ReconciliationReport> {
+    const { data } = await http.get<ReconciliationReport>(`${Monitoring.endpoint}/reconciliation`, { trackActivity: false });
+    return data;
+  }
+
+  static async deleteOrphan(path: string): Promise<{ state: string; path: string; confirmed: boolean }> {
+    const { data } = await http.post(`${Monitoring.endpoint}/reconciliation/orphans/delete`, { path, confirm: true }, { timeout: UPLOAD_TIMEOUT });
+    return data;
+  }
+
+  static async loadStatus(): Promise<BulkLoadStatus> {
+    const { data } = await http.get<BulkLoadStatus>(`${Monitoring.endpoint}/loader`, { trackActivity: false });
+    return data;
+  }
+
+  static async resumeLoad(): Promise<BulkLoadStatus> {
+    const { data } = await http.post<BulkLoadStatus>(`${Monitoring.endpoint}/loader/resume`, undefined, { timeout: UPLOAD_TIMEOUT });
     return data;
   }
 

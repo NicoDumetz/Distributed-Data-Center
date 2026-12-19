@@ -169,6 +169,7 @@ start_backend() {
 
     "$VENV_DIR/bin/python" -m pip install -r "$BACKEND_DIR/requirements.txt"
     cd "$ROOT_DIR"
+    "$VENV_DIR/bin/python" -m backend.cli ensure-admin
     "$VENV_DIR/bin/python" -m uvicorn backend.main:app --reload
 }
 
@@ -186,7 +187,7 @@ start_all() {
         echo "The development stack is already running. Use './dev.sh stop' to stop it." >&2
         return 1
     fi
-    check_ports dbms1 dbms2 namenode datanode1 datanode2
+    check_ports dbms1 dbms2 namenode datanode1 datanode2 docker-manager
     rm -f "$STACK_PID_FILE"
     printf '%s\n' "$$" > "$STACK_PID_FILE"
 
@@ -216,11 +217,14 @@ start_all() {
     trap 'exit 130' INT TERM
 
     compose up -d
+    start_manager
 
     if [[ ! -x "$VENV_DIR/bin/python" ]]; then
         python3 -m venv "$VENV_DIR"
     fi
     "$VENV_DIR/bin/python" -m pip install -r "$BACKEND_DIR/requirements.txt"
+    cd "$ROOT_DIR"
+    "$VENV_DIR/bin/python" -m backend.cli ensure-admin
 
     if [[ ! -d "$FRONTEND_DIR/node_modules" ]]; then
         (cd "$FRONTEND_DIR" && npm install)

@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -12,6 +14,7 @@ import pytest
 from sqlalchemy import select
 from backend.db.connection import openSession
 from backend.db.course_models import Article, BeRead, Read, User
+from backend.db.models import UserUidRegistry
 from backend.db.sharding import DatabaseFragment, articleFragments, readFragment, selectUserFragment
 from backend.schemas.users import UserCreate
 from backend.services.users import createUser
@@ -105,6 +108,7 @@ def test_fragmentRulesAndCourseCrud(client):
     duplicate = {**users[0], "region": "HongKong"}
     assert client.post("/catalog/users", json=duplicate).status_code == 409
     updated = {**users[0], "name": "Synthetic Beijing Updated"}
+    updated.pop("uid")
     assert client.put(f"/catalog/users/{users[0]['uid']}", json=updated).status_code == 200
 
     generated = [client.post("/catalog/users", json={"name": f"Generated {region}", "region": region}) for region in ("Beijing", "HongKong")]
@@ -153,6 +157,21 @@ def test_fragmentRulesAndCourseCrud(client):
     assert any(item["aid"] == science["aid"] for item in ranking.json()["articles"])
 
 
+def testGeneratedCourseUsersReserveUidsAcrossConcurrentFragments(client):
+    barrier = Barrier(2)
+
+    def createUserIn(region: str):
+        barrier.wait(timeout=10)
+        return client.post("/catalog/users", json={"name": f"Concurrent {region}", "region": region})
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(createUserIn, ("Beijing", "HongKong")))
+    assert [response.status_code for response in responses] == [201, 201]
+    first_uid, second_uid = (response.json()["uid"] for response in responses)
+    assert first_uid != second_uid
+    assert client.get(f"/catalog/users/{first_uid}").json()["region"] == "Beijing"
+    assert client.get(f"/catalog/users/{second_uid}").json()["region"] == "HongKong"
+
 def testHdfsContentAndDatabaseMonitoring(client):
     suffix, aid = uuid.uuid4().hex[:8], f"content-{uuid.uuid4().hex[:8]}"
     article = {"aid": aid, "title": "Synthetic content", "category": "science", "language": "en"}
@@ -167,11 +186,10 @@ def testHdfsContentAndDatabaseMonitoring(client):
     assert downloaded.status_code == 200
     assert downloaded.content == payload
     nested = b"synthetic nested image"
-    with openSession(DatabaseFragment.DBMS1) as session:
-        stored_article = session.scalar(select(Article).where(Article.aid == aid))
-        if stored_article:
-            stored_article.image = ["images/nested-image.jpg"]
-            session.commit()
+    stored_article = client.get(f"/articles/{aid}").json()
+    stored_article["image"] = ["images/nested-image.jpg"]
+    updated = client.put(f"/articles/{aid}", json=stored_article)
+    assert updated.status_code == 200
     storage.mkdirs(f"/articles/article{aid}/images")
     storage.put(f"/articles/article{aid}/images/nested-image.jpg", nested)
     nested_download = client.get(f"/articles/{aid}/contents/images/nested-image.jpg")
@@ -187,9 +205,13 @@ def testGlobalBeReadCountsLogicalArticlesAndExposesPhysicalRows(client):
     before = client.get("/be-read?limit=100").json()
     science_id, technology_id = f"be-read-science-{uuid.uuid4().hex[:8]}", f"be-read-tech-{uuid.uuid4().hex[:8]}"
     values = {"timestamp": "1506332297000", "read_num": 1, "read_uid_list": ["synthetic"], "comment_num": 0, "comment_uid_list": [], "agree_num": 0, "agree_uid_list": [], "share_num": 0, "share_uid_list": []}
+    science_article = Article(id=f"article:{science_id}", timestamp="1506332297000", aid=science_id, title="Synthetic science", category="science")
+    technology_article = Article(id=f"article:{technology_id}", timestamp="1506332297000", aid=technology_id, title="Synthetic technology", category="technology")
     with openSession(DatabaseFragment.DBMS1) as session, session.begin():
+        session.add(science_article)
         session.add(BeRead(id=f"br:{science_id}", aid=science_id, **values))
     with openSession(DatabaseFragment.DBMS2) as session, session.begin():
+        session.add_all((Article(id=f"article:{science_id}", timestamp="1506332297000", aid=science_id, title="Synthetic science", category="science"), technology_article))
         session.add_all((BeRead(id=f"br:{science_id}", aid=science_id, **values), BeRead(id=f"br:{technology_id}", aid=technology_id, **values)))
     with openSession(DatabaseFragment.DBMS1) as first, openSession(DatabaseFragment.DBMS2) as second:
         assert first.query(BeRead).filter(BeRead.aid == science_id).count() == 1
@@ -230,6 +252,8 @@ def testCourseGeneratorSqlLoadIsStreamingAndIdempotent(client, tmp_path: Path):
     assert storage.read("/articles/article1/text_a1.txt") == b"synthetic generated article text"
     with openSession(DatabaseFragment.DBMS1) as session:
         assert session.scalar(select(User).where(User.uid == user_uid)) is not None
+        reservation = session.get(UserUidRegistry, user_uid)
+        assert reservation.region == "Beijing"
         assert session.scalar(select(Read).where(Read.uid == user_uid)) is not None
 
 
