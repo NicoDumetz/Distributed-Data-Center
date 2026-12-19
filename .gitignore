@@ -3,7 +3,9 @@
 .env.*
 !.env.example
 *.secret
-Sujet/*
+Sujet/
+reports/
+Slsit/*
 # Python / FastAPI
 __pycache__/
 *.py[cod]

@@ -76,6 +76,8 @@ def main() -> None:
     load_parser.add_argument("--generator-dir", type=Path, required=True, help="Directory containing user.sql, article.sql, user_read.sql, and articles/")
     load_parser.add_argument("--batch-size", type=int, default=500)
     load_parser.add_argument("--max-file-bytes", type=int, default=128 * 1024 * 1024)
+    load_parser.add_argument("--checkpoint-files", type=int, default=100)
+    load_parser.add_argument("--checkpoint-seconds", type=float, default=10.0)
     args = parser.parse_args()
     if args.command == "create-admin":
         createAdmin(args.from_env)
@@ -86,7 +88,7 @@ def main() -> None:
 
         import json
 
-        print(json.dumps(loadGeneratedDataset(args.generator_dir, args.batch_size, args.max_file_bytes), indent=2))
+        print(json.dumps(loadGeneratedDataset(args.generator_dir, args.batch_size, args.max_file_bytes, checkpoint_files=args.checkpoint_files, checkpoint_seconds=args.checkpoint_seconds), indent=2))
 
 
 if __name__ == "__main__":

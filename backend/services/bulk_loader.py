@@ -17,6 +17,8 @@
 
 import csv
 from collections import defaultdict
+import math
+import sys
 import hashlib
 import logging
 from pathlib import Path, PurePosixPath
@@ -72,7 +74,9 @@ def loadIdentity(generator_dir: Path) -> tuple[str, str]:
     return encoded[:64], encoded
 
 
-def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_bytes: int = 128 * 1024 * 1024, load_id: str | None = None) -> dict[str, object]:
+def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_bytes: int = 128 * 1024 * 1024, load_id: str | None = None, checkpoint_files: int = 100, checkpoint_seconds: float = 10.0) -> dict[str, object]:
+    if checkpoint_files < 1 or not math.isfinite(checkpoint_seconds) or checkpoint_seconds <= 0:
+        raise InvalidRequest("checkpoint-files and checkpoint-seconds must be positive")
     if batch_size < 1 or batch_size > 5000 or max_file_bytes < 1:
         raise InvalidRequest("batch-size must be 1-5000 and max-file-bytes must be positive")
     generator_dir = generator_dir.resolve()
@@ -87,19 +91,37 @@ def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_by
         checkpoint = dict(existing["checkpoint"]) if existing else {"completed_tables": [], "completed_content": [], "stage": "starting"}
         if existing and existing["status"] == "completed":
             checkpoint["completed_tables"] = []
+            checkpoint["sql_lines"] = {}
         checkpoint["source_key"] = hashlib.sha256(str(generator_dir).encode()).hexdigest()
         saveLoadState(load_id, manifest, checkpoint, "running")
-        return runGeneratedDataset(generator_dir, batch_size, max_file_bytes, load_id, manifest, checkpoint)
+        return runGeneratedDataset(generator_dir, batch_size, max_file_bytes, load_id, manifest, checkpoint, checkpoint_files, checkpoint_seconds)
     except Exception as error:
-        status = loadStatus(load_id)
-        checkpoint = status["checkpoint"] if status else {"completed_tables": [], "completed_content": [], "stage": "starting"}
-        saveLoadState(load_id, manifest, dict(checkpoint), "failed", error_type=type(error).__name__)
+        original = getattr(error, "orig", error)
+        args = getattr(original, "args", ())
+        errno = args[0] if args and isinstance(args[0], int) else None
+        logger.error("Bulk load stopped: type=%s mysql_errno=%s", type(error).__name__, errno)
+        try:
+            status = loadStatus(load_id)
+            saved = status["checkpoint"] if status else {"completed_tables": [], "completed_content": [], "stage": "starting"}
+            saveLoadState(load_id, manifest, dict(saved), "failed", error_type=type(error).__name__)
+        except Exception as tracking_error:
+            original = getattr(tracking_error, "orig", tracking_error)
+            args = getattr(original, "args", ())
+            logger.error("Could not persist failed load status: type=%s mysql_errno=%s",
+                         type(tracking_error).__name__, args[0] if args and isinstance(args[0], int) else None)
         raise
     finally:
-        releaseLoadLock(lock, load_id)
+        failing = sys.exc_info()[0] is not None
+        try:
+            releaseLoadLock(lock, load_id)
+        except Exception:
+            if not failing:
+                raise
+            logger.error("Could not release bulk load lock while handling the original failure")
 
 
-def runGeneratedDataset(generator_dir: Path, batch_size: int, max_file_bytes: int, load_id: str, manifest: str, checkpoint: dict[str, object]) -> dict[str, object]:
+
+def runGeneratedDataset(generator_dir: Path, batch_size: int, max_file_bytes: int, load_id: str, manifest: str, checkpoint: dict[str, object], checkpoint_files: int = 100, checkpoint_seconds: float = 10.0) -> dict[str, object]:
     user_regions = loadUserRegionMap(generator_dir / "user.sql")
     report: dict[str, object] = {"rows_read": defaultdict(int), "rows_written": defaultdict(int), "placements": defaultdict(int), "replicated_rows": 0, "rows_skipped": 0, "rows_failed": 0, "files_uploaded": 0, "files_skipped": 0, "files_failed": 0, "content_failures": [], "errors": [], "user_regions": user_regions, "ready_article_aids": set()}
     for name, config in SQL_TABLES.items():
@@ -109,12 +131,18 @@ def runGeneratedDataset(generator_dir: Path, batch_size: int, max_file_bytes: in
         if name in checkpoint.get("completed_tables", []):
             if name == "articles":
                 report["ready_article_aids"].update(row["aid"] for _, row in readGeneratorSql(source, "article", config["columns"]))
+                uploadArticleContents(generator_dir, source, max_file_bytes, report, load_id, manifest, checkpoint, checkpoint_files, checkpoint_seconds)
             continue
         checkpoint["stage"] = f"loading {name}"
         saveLoadState(load_id, manifest, checkpoint, "running")
         failures_before = int(report["rows_failed"])
+        committed_line = int(checkpoint.get("sql_lines", {}).get(name, 0))
+        if name == "articles" and committed_line:
+            report["ready_article_aids"].update(row["aid"] for number, row in readGeneratorSql(source, "article", config["columns"]) if number <= committed_line)
         batch: list[dict[str, object]] = []
         for line_number, source_row in readGeneratorSql(source, str(config["table"]), config["columns"]):
+            if line_number <= committed_line:
+                continue
             report["rows_read"][name] += 1
             try:
                 record = normalizeGeneratorRow(name, source_row, user_regions)
@@ -128,6 +156,9 @@ def runGeneratedDataset(generator_dir: Path, batch_size: int, max_file_bytes: in
                 report["errors"].append(errorRow(source.name, line_number, source_row, error))
                 if len(report["errors"]) >= 100:
                     raise InvalidRequest("Generator import stopped after 100 invalid rows") from error
+            if not batch and int(report["rows_failed"]) == failures_before:
+                checkpoint.setdefault("sql_lines", {})[name] = line_number
+                saveLoadState(load_id, manifest, checkpoint, "running")
         if batch:
             flushGeneratorBatch(name, batch, config["model"], report)
         if int(report["rows_failed"]) == failures_before:
@@ -136,7 +167,7 @@ def runGeneratedDataset(generator_dir: Path, batch_size: int, max_file_bytes: in
             saveLoadState(load_id, manifest, checkpoint, "running")
         if name == "articles":
             syncActiveReplica()
-            uploadArticleContents(generator_dir, source, max_file_bytes, report, load_id, manifest, checkpoint)
+            uploadArticleContents(generator_dir, source, max_file_bytes, report, load_id, manifest, checkpoint, checkpoint_files, checkpoint_seconds)
     report["rows_read"] = dict(report["rows_read"])
     report["rows_written"] = dict(report["rows_written"])
     report["placements"] = dict(report["placements"])
@@ -298,7 +329,9 @@ def userRegionFor(report: dict[str, object], uid: str) -> str:
     return str(regions[uid])
 
 
-def uploadArticleContents(generator_dir: Path, source: Path, max_file_bytes: int, report: dict[str, object], load_id: str, manifest: str, checkpoint: dict[str, object]) -> None:
+def uploadArticleContents(generator_dir: Path, source: Path, max_file_bytes: int, report: dict[str, object], load_id: str, manifest: str, checkpoint: dict[str, object], checkpoint_files: int = 100, checkpoint_seconds: float = 10.0) -> None:
+    pending = 0
+    last_saved = time.monotonic()
     completed = set(checkpoint.get("completed_content", []))
     for line_number, row in readGeneratorSql(source, "article", SQL_TABLES["articles"]["columns"]):
         names = articleFilenames(row)
@@ -315,13 +348,22 @@ def uploadArticleContents(generator_dir: Path, source: Path, max_file_bytes: int
                 state = uploadArticleFile(generator_dir, row["aid"], name, max_file_bytes)
                 report["files_uploaded" if state == "UPLOADED" else "files_skipped"] += 1
                 completed.add(content_path)
-                checkpoint["completed_content"] = sorted(completed)
-                checkpoint["stage"] = f"verified {len(completed)} HDFS files"
-                saveLoadState(load_id, manifest, checkpoint, "running")
             except Exception as error:
                 report["files_failed"] += 1
                 report["content_failures"].append({"line": line_number, "aid": row.get("aid"), "filename": name, "sql_state": "WRITTEN_OR_PARTIAL", "hdfs_state": "FAILED", "error": type(error).__name__})
                 logger.exception("Article content transfer failed for aid %s", row.get("aid"))
+            else:
+                pending += 1
+            # SQL checkpoint errors must abort the load, not masquerade as HDFS failures.
+            if pending and (pending >= checkpoint_files or time.monotonic() - last_saved >= checkpoint_seconds):
+                checkpoint["completed_content"] = sorted(completed)
+                checkpoint["stage"] = f"verified {len(completed)} HDFS files"
+                saveLoadState(load_id, manifest, checkpoint, "running")
+                pending, last_saved = 0, time.monotonic()
+    if pending:
+        checkpoint["completed_content"] = sorted(completed)
+        checkpoint["stage"] = f"verified {len(completed)} HDFS files"
+        saveLoadState(load_id, manifest, checkpoint, "running")
 
 
 def articleFilenames(row: dict[str, str]) -> list[str]:
