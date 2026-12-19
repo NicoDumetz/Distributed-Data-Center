@@ -74,6 +74,7 @@ def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_by
     if batch_size < 1 or batch_size > 5000 or max_file_bytes < 1:
         raise InvalidRequest("batch-size must be 1-5000 and max-file-bytes must be positive")
     generator_dir = generator_dir.resolve()
+    storage.waitForSafeModeExit()
     automatic_id, manifest = loadIdentity(generator_dir)
     load_id = load_id or automatic_id
     if load_id != automatic_id:
@@ -97,7 +98,6 @@ def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_by
 
 
 def runGeneratedDataset(generator_dir: Path, batch_size: int, max_file_bytes: int, load_id: str, manifest: str, checkpoint: dict[str, object]) -> dict[str, object]:
-    storage.waitForSafeModeExit()
     user_regions = loadUserRegionMap(generator_dir / "user.sql")
     report: dict[str, object] = {"rows_read": defaultdict(int), "rows_written": defaultdict(int), "placements": defaultdict(int), "replicated_rows": 0, "rows_skipped": 0, "rows_failed": 0, "files_uploaded": 0, "files_skipped": 0, "files_failed": 0, "content_failures": [], "errors": [], "user_regions": user_regions, "ready_article_aids": set()}
     for name, config in SQL_TABLES.items():
