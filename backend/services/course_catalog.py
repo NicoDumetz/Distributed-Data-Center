@@ -21,10 +21,11 @@ import logging
 from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert
+from sqlalchemy.exc import IntegrityError
 from backend.core.errors import DuplicateResource, InvalidRequest, ResourceNotFound, ServiceUnavailable
 from backend.db.connection import openSession
 from backend.db.course_models import Article, BeRead, PopularRank, Read, User, currentCourseTimestamp
-from backend.db.repositories.course import findArticle, findRead, findUser, listArticles, listReads, listUsers
+from backend.db.repositories.course import findArticle, findRead, findUser, listArticles, maxNumericUid, listReads, listUsers
 from backend.db.sharding import DatabaseFragment, articleFragments, beReadFragments, popularRankFragment, readFragment, selectUserFragment
 from backend.db.upserts import updateOnDuplicate
 from backend.schemas.common import Page
@@ -56,24 +57,49 @@ def getCourseUser(uid: str) -> CourseUserResponse:
     raise ResourceNotFound("User not found")
 
 
+UID_ALLOCATION_ATTEMPTS = 5
+
+
 def createCourseUser(payload: CourseUserInput) -> CourseUserResponse:
+    if payload.uid is not None:
+        return insertCourseUser(payload, payload.uid)
+    for _ in range(UID_ALLOCATION_ATTEMPTS):
+        try:
+            return insertCourseUser(payload, nextCourseUid())
+        except DuplicateResource:
+            continue
+    raise ServiceUnavailable("Could not allocate a free uid; retry the request")
+
+
+def nextCourseUid() -> str:
+    highest = 0
+    for fragment in DatabaseFragment:
+        with openSession(fragment) as session:
+            highest = max(highest, maxNumericUid(session))
+    return str(highest + 1)
+
+
+def insertCourseUser(payload: CourseUserInput, uid: str) -> CourseUserResponse:
     fragment = selectUserFragment(payload.region)
     for candidate in DatabaseFragment:
         with openSession(candidate) as session:
-            if findUser(session, payload.uid):
+            if findUser(session, uid):
                 raise DuplicateResource("uid already exists")
-    with openSession(fragment) as session, session.begin():
-        values = payload.model_dump(exclude={"id", "timestamp"})
-        row = User(id=payload.id or f"user:{payload.uid}", timestamp=payload.timestamp or currentCourseTimestamp(), **values)
-        session.add(row)
-        session.flush()
-        session.refresh(row)
-        return toUserResponse(row)
+    try:
+        with openSession(fragment) as session, session.begin():
+            values = payload.model_dump(exclude={"id", "timestamp", "uid"})
+            row = User(id=payload.id or f"user:{uid}", uid=uid, timestamp=payload.timestamp or currentCourseTimestamp(), **values)
+            session.add(row)
+            session.flush()
+            session.refresh(row)
+            return toUserResponse(row)
+    except IntegrityError as error:
+        raise DuplicateResource("uid already exists") from error
 
 
 def updateCourseUser(uid: str, payload: CourseUserInput) -> CourseUserResponse:
     original = getCourseUser(uid)
-    if payload.uid != uid or payload.region != original.region:
+    if (payload.uid is not None and payload.uid != uid) or payload.region != original.region:
         raise InvalidRequest("uid and region are immutable placement keys")
     fragment = selectUserFragment(original.region)
     with openSession(fragment) as session, session.begin():

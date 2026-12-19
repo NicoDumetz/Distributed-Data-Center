@@ -15,13 +15,18 @@
 #
 # ===========================================================================
 
-from sqlalchemy import func, select
+from sqlalchemy import BigInteger, cast, func, select
 from sqlalchemy.orm import Session
 from backend.db.course_models import Article, BeRead, PopularRank, Read, User
 
 
 def findUser(session: Session, uid: str) -> User | None:
     return session.scalar(select(User).where(User.uid == uid))
+
+
+def maxNumericUid(session: Session) -> int:
+    numeric = User.uid.regexp_match("^[0-9]+$")
+    return session.scalar(select(func.max(cast(User.uid, BigInteger))).where(numeric)) or 0
 
 
 def listUsers(session: Session, region: str | None, name: str | None, offset: int, limit: int) -> tuple[list[User], int]:
