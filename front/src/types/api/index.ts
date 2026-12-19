@@ -70,7 +70,8 @@ export interface AccountUpdate {
 }
 
 export interface CourseUserInput {
-  uid: string;
+  /** Omit on create: the API assigns the next numeric uid. */
+  uid?: string;
   name: string;
   gender?: string | null;
   email?: string | null;
@@ -86,6 +87,7 @@ export interface CourseUserInput {
 
 export interface CourseUser extends CourseUserInput {
   id: string;
+  uid: string;
   timestamp: string;
 }
 

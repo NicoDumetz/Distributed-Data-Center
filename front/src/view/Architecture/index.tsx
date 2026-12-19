@@ -16,7 +16,7 @@
 // ===========================================================================
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, BookOpen, FilePlus2, UserPlus } from "lucide-react";
+import { Activity, BookOpen, FilePlus2, Plus, UserPlus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Cluster as ClusterApi, Health } from "~/api";
@@ -149,6 +149,7 @@ export default function Architecture() {
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [modal, setModal] = useState<"user" | "article" | "read" | null>(null);
   const [pendingNode, setPendingNode] = useState<DiagramDataNode | null>(null);
+  const [confirmAdd, setConfirmAdd] = useState(false);
   const [operations, setOperations] = useState<ClusterOperation[]>([]);
   const storeExpectedUntil = useRef(0);
   const storeStartedAt = useRef(0);
@@ -314,6 +315,20 @@ export default function Architecture() {
     onError: (error) => toast.error("Cluster operation refused", errorMessage(error)),
   });
 
+  const addNode = useMutation({
+    mutationFn: ClusterApi.addDataNode,
+    onSuccess: (operation) => {
+      setOperations((current) => [operation, ...current]);
+      setConfirmAdd(false);
+      toast.info("DataNode requested", `Starting ${operation.node_id}; it appears on the diagram once the NameNode sees it.`);
+    },
+    onError: (error) => {
+      setConfirmAdd(false);
+      toast.error("Cluster operation refused", errorMessage(error));
+    },
+  });
+  const operationRunning = operations.some((operation) => !isTerminal(operation));
+
   const updateOperation = (operation: ClusterOperation) => {
     setOperations((current) => current.map((item) => (item.operation_id === operation.operation_id ? operation : item)));
     if (isTerminal(operation)) {
@@ -339,6 +354,11 @@ export default function Architecture() {
             <Button icon={<BookOpen className="h-4 w-4" />} onClick={() => setModal("read")}>
               Record read
             </Button>
+            {isAdmin ? (
+              <Button variant="secondary" icon={<Plus className="h-4 w-4" />} disabled={operationRunning} onClick={() => setConfirmAdd(true)}>
+                Add DataNode
+              </Button>
+            ) : null}
           </>
         }
       />
@@ -421,6 +441,16 @@ export default function Architecture() {
         }
         onConfirm={() => pendingNode && nodeAction.mutate(pendingNode)}
         onClose={() => setPendingNode(null)}
+      />
+      <ConfirmDialog
+        open={confirmAdd}
+        tone="primary"
+        loading={addNode.isPending}
+        title="Add a DataNode"
+        confirmLabel="Add DataNode"
+        message="The docker-manager starts a new DataNode container. It joins the cluster, appears on the diagram and becomes a target for new block replicas."
+        onConfirm={() => addNode.mutate()}
+        onClose={() => setConfirmAdd(false)}
       />
     </div>
   );

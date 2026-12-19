@@ -64,7 +64,7 @@ function toDraft(user?: CourseUser): Draft {
 
 function toPayload(draft: Draft): CourseUserInput {
   return {
-    uid: draft.uid.trim(),
+    uid: draft.uid.trim() || undefined,
     name: draft.name.trim(),
     gender: emptyToNull(draft.gender),
     email: emptyToNull(draft.email),
@@ -107,7 +107,7 @@ export function UserFormModal({ onClose, onSaved, open, user }: UserFormModalPro
     mutationFn: () => (isEdit ? Users.update(user.uid, toPayload(draft)) : Users.create(toPayload(draft))),
     onSuccess: async (saved) => {
       await queryClient.invalidateQueries({ queryKey: ["users"] });
-      toast.success(isEdit ? "User updated" : "User created", `Stored on ${FRAGMENT_LABELS[userFragment(saved.region) ?? "dbms1"]}.`);
+      toast.success(isEdit ? "User updated" : `User ${saved.uid} created`, `Stored on ${FRAGMENT_LABELS[userFragment(saved.region) ?? "dbms1"]}.`);
       onSaved?.(saved);
       onClose();
     },
@@ -126,7 +126,7 @@ export function UserFormModal({ onClose, onSaved, open, user }: UserFormModalPro
       onClose={onClose}
       size="lg"
       title={isEdit ? `Edit user ${user.uid}` : "New user"}
-      description={isEdit ? "uid and region are placement keys and cannot change." : "The region decides which DBMS stores the user and all of their reads."}
+      description={isEdit ? "uid and region are placement keys and cannot change." : "The uid is assigned automatically. The region decides which DBMS stores the user and all of their reads."}
       footer={
         <>
           <Button variant="secondary" onClick={onClose} disabled={mutation.isPending}>
@@ -139,10 +139,12 @@ export function UserFormModal({ onClose, onSaved, open, user }: UserFormModalPro
       }
     >
       <form id="user-form" className="space-y-4" onSubmit={handleSubmit}>
-        <div className="grid gap-4 sm:grid-cols-3">
-          <Field label="uid" htmlFor="user-uid" required>
-            <input id="user-uid" className="input" required maxLength={128} disabled={isEdit} value={draft.uid} onChange={(event) => set("uid", event.target.value)} />
-          </Field>
+        <div className={`grid gap-4 ${isEdit ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}>
+          {isEdit && (
+            <Field label="uid" htmlFor="user-uid">
+              <input id="user-uid" className="input" disabled value={draft.uid} readOnly />
+            </Field>
+          )}
           <Field label="Name" htmlFor="user-name" required>
             <input id="user-name" className="input" required maxLength={255} value={draft.name} onChange={(event) => set("name", event.target.value)} />
           </Field>

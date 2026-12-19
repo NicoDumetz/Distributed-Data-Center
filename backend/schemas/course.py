@@ -26,7 +26,7 @@ class CourseUserInput(BaseModel):
 
     id: str | None = Field(default=None, max_length=160, description="Source row ID; optional for API-created records")
     timestamp: str | None = Field(default=None, pattern=COURSE_TIMESTAMP_PATTERN, description="Generator timestamp in epoch milliseconds, represented as 13 or 14 digits")
-    uid: str = Field(min_length=1, max_length=128, examples=["1"])
+    uid: str | None = Field(default=None, min_length=1, max_length=128, examples=["1"], description="Optional on create: the API assigns the next numeric uid when omitted")
     name: str = Field(min_length=1, max_length=255)
     gender: str | None = None
     email: str | None = None
@@ -42,6 +42,7 @@ class CourseUserInput(BaseModel):
 
 class CourseUserResponse(CourseUserInput):
     id: str
+    uid: str
     timestamp: str
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 

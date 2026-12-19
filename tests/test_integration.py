@@ -106,6 +106,13 @@ def test_fragmentRulesAndCourseCrud(client):
     assert client.post("/catalog/users", json=duplicate).status_code == 409
     updated = {**users[0], "name": "Synthetic Beijing Updated"}
     assert client.put(f"/catalog/users/{users[0]['uid']}", json=updated).status_code == 200
+
+    generated = [client.post("/catalog/users", json={"name": f"Generated {region}", "region": region}) for region in ("Beijing", "HongKong")]
+    assert [item.status_code for item in generated] == [201, 201]
+    first, second = (item.json()["uid"] for item in generated)
+    assert first.isdigit() and int(second) == int(first) + 1
+    assert generated[0].json()["id"] == f"user:{first}"
+
     assert articleFragments("science") == (DatabaseFragment.DBMS1, DatabaseFragment.DBMS2)
     assert articleFragments("technology") == (DatabaseFragment.DBMS2,)
 
