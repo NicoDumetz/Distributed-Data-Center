@@ -137,6 +137,8 @@ def courseLoadStatusRoute() -> dict[str, object]:
 def resumeCourseLoadRoute(background_tasks: BackgroundTasks, request: Request) -> dict[str, object]:
     path, load_id, manifest = configuredLoadIdentity()
     current = loadStatus(load_id)
+    if current and current["status"] == "completed":
+        return current
     if not current or current["status"] not in {"queued", "running"}:
         checkpoint = dict(current["checkpoint"]) if current else {"completed_tables": [], "completed_content": [], "stage": "queued"}
         checkpoint["source_key"] = hashlib.sha256(str(path).encode()).hexdigest()

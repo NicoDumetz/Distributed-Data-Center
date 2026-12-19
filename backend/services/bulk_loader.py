@@ -82,9 +82,9 @@ def loadGeneratedDataset(generator_dir: Path, batch_size: int = 500, max_file_by
     lock = acquireLoadLock(load_id)
     try:
         existing = loadStatus(load_id)
-        if existing and existing["status"] == "completed":
-            return existing["report"] or {"load_id": load_id, "status": "completed", "checkpoint": existing["checkpoint"]}
         checkpoint = dict(existing["checkpoint"]) if existing else {"completed_tables": [], "completed_content": [], "stage": "starting"}
+        if existing and existing["status"] == "completed":
+            checkpoint["completed_tables"] = []
         checkpoint["source_key"] = hashlib.sha256(str(generator_dir).encode()).hexdigest()
         saveLoadState(load_id, manifest, checkpoint, "running")
         return runGeneratedDataset(generator_dir, batch_size, max_file_bytes, load_id, manifest, checkpoint)
